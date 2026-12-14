@@ -25,14 +25,14 @@ const DEAD_ADDRESS = '0x000000000000000000000000000000000000dead';
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 // Discovery & Filter Thresholds
-const DISCOVERY_INTERVAL_MS = 45 * 1000;          // Poll new_pools every 45s
+const DISCOVERY_INTERVAL_MS = 60 * 1000;          // Poll new_pools every 60s
 const MAX_TOKEN_AGE_MINUTES = 45;                 // Age < 45 minutes
 const MIN_M5_VOLUME_USD = 1000;                   // 5m volume > $1,000
 const MIN_M5_BUYS = 5;                            // 5m buys >= 5
 
 // GoPlus Security Thresholds
 const MAX_TAX_PERCENT = 5;                        // Buy & Sell tax <= 5%
-const MAX_TOP10_PERCENT = 25;                     // Top 10 holders < 25%
+const MAX_TOP10_PERCENT = 25;                     // Top 10 holders < 25% (when available)
 const REJECT_COOLDOWN_MS = 5 * 60 * 1000;         // Avoid re-checking rejected coins for 5m
 
 // Hard Sleep After Sending Alert
@@ -40,13 +40,13 @@ const HARD_PAUSE_DURATION_MS = 10 * 60 * 1000;    // 10 minutes hard sleep
 
 // Multiplier Tracker Settings
 const MULTIPLIER_LEVELS = [1.5, 2, 3, 5, 8, 10, 15, 20, 50];
-const MULTIPLIER_CHECK_INTERVAL_MS = 45 * 1000;   // Every 45s
+const MULTIPLIER_CHECK_INTERVAL_MS = 60 * 1000;   // Every 60s
 const MULTIPLIER_TRACK_DURATION_MS = 3 * 60 * 60 * 1000; // 3 hours
 const GECKO_BATCH_SIZE = 30;
 
 // GeckoTerminal Rate-Limit Guard (Anti-429)
-const GECKO_MIN_SPACING_MS = 15 * 1000;           // At least 15s between any two GeckoTerminal calls
-const GECKO_429_COOLDOWN_MS = 65 * 1000;          // Pause GeckoTerminal calls 65s if 429 occurs
+const GECKO_MIN_SPACING_MS = 25 * 1000;           // At least 25s between any two GeckoTerminal calls
+const GECKO_429_COOLDOWN_MS = 90 * 1000;          // Pause GeckoTerminal calls 90s if 429 occurs
 
 // Cleanup Interval
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
@@ -216,12 +216,12 @@ async function analyzeTokenWithGoPlus(candidate) {
       candidate.totalSupply = Number(sec.total_supply);
     }
 
-    // 1. Honeypot check
+    // 1. Strict Honeypot check
     if (sec.is_honeypot !== '0') {
       return { passed: false, reason: `Honeypot detected (is_honeypot=${sec.is_honeypot})` };
     }
 
-    // 2. Buy & Sell tax check (<= 5%)
+    // 2. Strict Buy & Sell tax check (<= 5%)
     if (sec.buy_tax === undefined || sec.buy_tax === '' || sec.sell_tax === undefined || sec.sell_tax === '') {
       return { passed: false, reason: 'Buy/Sell tax not verified by GoPlus' };
     }
@@ -240,48 +240,48 @@ async function analyzeTokenWithGoPlus(candidate) {
       };
     }
 
-    // 3. Top 10 Holders check (< 25%, excluding LP / Four.meme / Burn addresses)
-    if (!Array.isArray(sec.holders) || sec.holders.length === 0) {
-      return { passed: false, reason: 'Holders list unavailable' };
-    }
+    // 3. Optional Top 10 Holders check (< 25%) — evaluated only if holders list is available
+    let top10Percent = null;
 
-    const excludedAddresses = new Set([
-      FOUR_MEME_MANAGER,
-      ZERO_ADDRESS,
-      DEAD_ADDRESS,
-      candidate.poolAddress.toLowerCase(),
-    ]);
-    if (Array.isArray(sec.dex)) {
-      for (const dexItem of sec.dex) {
-        if (dexItem?.pair) {
-          excludedAddresses.add(String(dexItem.pair).toLowerCase());
+    if (Array.isArray(sec.holders) && sec.holders.length > 0) {
+      const excludedAddresses = new Set([
+        FOUR_MEME_MANAGER,
+        ZERO_ADDRESS,
+        DEAD_ADDRESS,
+        candidate.poolAddress.toLowerCase(),
+      ]);
+      if (Array.isArray(sec.dex)) {
+        for (const dexItem of sec.dex) {
+          if (dexItem?.pair) {
+            excludedAddresses.add(String(dexItem.pair).toLowerCase());
+          }
         }
       }
-    }
 
-    const nonLpHolders = [];
-    for (const h of sec.holders) {
-      const holderAddr = String(h.address || '').toLowerCase();
-      const tag = String(h.tag || '').toLowerCase();
+      const nonLpHolders = [];
+      for (const h of sec.holders) {
+        const holderAddr = String(h.address || '').toLowerCase();
+        const tag = String(h.tag || '').toLowerCase();
 
-      if (!holderAddr || excludedAddresses.has(holderAddr)) continue;
-      if (tag.includes('pancakeswap') || tag.includes('four.meme') || tag.includes('null address')) {
-        continue;
+        if (!holderAddr || excludedAddresses.has(holderAddr)) continue;
+        if (tag.includes('pancakeswap') || tag.includes('four.meme') || tag.includes('null address')) {
+          continue;
+        }
+
+        const pct = Number(h.percent || 0) * 100;
+        if (Number.isFinite(pct) && pct > 0) {
+          nonLpHolders.push(pct);
+        }
+        if (nonLpHolders.length >= 10) break;
       }
 
-      const pct = Number(h.percent || 0) * 100;
-      if (Number.isFinite(pct) && pct > 0) {
-        nonLpHolders.push(pct);
+      top10Percent = nonLpHolders.reduce((sum, p) => sum + p, 0);
+      if (top10Percent >= MAX_TOP10_PERCENT) {
+        return {
+          passed: false,
+          reason: `Top 10 holders too concentrated (${top10Percent.toFixed(2)}% >= ${MAX_TOP10_PERCENT}%)`,
+        };
       }
-      if (nonLpHolders.length >= 10) break;
-    }
-
-    const top10Percent = nonLpHolders.reduce((sum, p) => sum + p, 0);
-    if (top10Percent >= MAX_TOP10_PERCENT) {
-      return {
-        passed: false,
-        reason: `Top 10 holders too concentrated (${top10Percent.toFixed(2)}% >= ${MAX_TOP10_PERCENT}%)`,
-      };
     }
 
     return {
@@ -337,6 +337,11 @@ async function sendTelegramAlert(candidate, security) {
     const tokenAddr = candidate.tokenAddress;
     const poolAddr = candidate.poolAddress;
 
+    const top10Display =
+      security.top10Percent !== null && Number.isFinite(security.top10Percent)
+        ? `${security.top10Percent.toFixed(2)}%`
+        : 'N/A (Pending)';
+
     const message = [
       `🟡🚨 <b>NEW BNB VOLUME ALERT!</b> 🚨🟡`,
       `🏆 <b>${safeName} ($${safeSymbol})</b>`,
@@ -349,7 +354,7 @@ async function sendTelegramAlert(candidate, security) {
       `⏱ <b>Pool Age:</b> <code>${candidate.ageMinutes.toFixed(1)} min</code>`,
       ``,
       `🛡 <b>GoPlus Security:</b> <code>Safe ✅ (Not Honeypot)</code>`,
-      `👥 <b>Top 10 Holders:</b> <code>${security.top10Percent.toFixed(2)}%</code>`,
+      `👥 <b>Top 10 Holders:</b> <code>${top10Display}</code>`,
       `⚖️ <b>Taxes:</b> <code>Buy: ${security.buyTaxPercent.toFixed(1)}% | Sell: ${security.sellTaxPercent.toFixed(1)}%</code>`,
       ``,
       `📋 <b>Contract Address (CA):</b>`,
@@ -511,7 +516,6 @@ function parseGeckoNewPools(payload) {
     const pools = payload?.data;
     if (!Array.isArray(pools) || pools.length === 0) return candidates;
 
-    // Build lookup map for included base_token & dex metadata
     const includedTokens = new Map();
     const includedDexes = new Map();
     if (Array.isArray(payload.included)) {
@@ -578,7 +582,6 @@ function parseGeckoNewPools(payload) {
     console.error('⚠️ Error parsing GeckoTerminal new_pools payload:', err.message);
   }
 
-  // Sort by highest 5m USD volume descending so the first safe coin is Top 1
   candidates.sort((a, b) => b.volumeM5 - a.volumeM5);
   return candidates;
 }
@@ -610,7 +613,6 @@ async function scanNewBscPools() {
         continue;
       }
 
-      // Update marketCapUsd if GeckoTerminal lacked FDV/MC and GoPlus gave totalSupply
       if (candidate.marketCapUsd <= 0 && candidate.priceUsd > 0 && candidate.totalSupply > 0) {
         candidate.marketCapUsd = candidate.priceUsd * candidate.totalSupply;
       }
@@ -631,7 +633,6 @@ async function scanNewBscPools() {
           });
         }
 
-        // Enter 10-minute hard sleep after sending the Top 1 alert
         activateHardSleep();
         break;
       }
@@ -644,25 +645,24 @@ async function scanNewBscPools() {
 }
 
 function startSchedulers() {
-  // Initial scan shortly after startup
   setTimeout(() => {
     scanNewBscPools();
   }, 2000);
 
-  // Scan new_pools every 45 seconds
+  // Poll GeckoTerminal new_pools every 60 seconds
   setInterval(() => {
     scanNewBscPools();
   }, DISCOVERY_INTERVAL_MS);
 
-  // Stagger Multiplier Tracker by ~22 seconds so both timers never collide on GeckoTerminal
+  // Stagger Multiplier Tracker by 30s and poll every 60 seconds
   setTimeout(() => {
     checkAllMultipliers();
     setInterval(() => {
       checkAllMultipliers();
     }, MULTIPLIER_CHECK_INTERVAL_MS);
-  }, 22 * 1000);
+  }, 30 * 1000);
 
-  console.log('⏱️ Schedulers started: New Pools (45s) & Multiplier Tracker (45s, staggered)');
+  console.log('⏱️ Schedulers started: New Pools (60s) & Multiplier Tracker (60s, staggered by 30s)');
 }
 
 // ==========================================
@@ -713,6 +713,7 @@ try {
         status: 'ok',
         chain: 'BSC',
         source: 'GeckoTerminal + GoPlus',
+        pollingIntervalSeconds: 60,
         isSleeping,
         sleepRemainingMinutes: getSleepRemainingMinutes(),
         trackedMultipliers: trackedTokens.size,
@@ -734,7 +735,7 @@ try {
 // ==========================================
 function startBot() {
   try {
-    console.log('🚀 Starting BSC GeckoTerminal + GoPlus Volume Sniper Bot (10m sleep after alert)...');
+    console.log('🚀 Starting BSC GeckoTerminal + GoPlus Volume Sniper Bot (60s polling | 10m sleep after alert)...');
     startMemoryCleanup();
     startSchedulers();
   } catch (err) {
