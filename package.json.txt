@@ -1,0 +1,16 @@
+{
+  "name": "bsc-fourmeme-pancakeswap-sniper-bot",
+  "version": "1.0.0",
+  "description": "Real-time BSC Four.meme & PancakeSwap Telegram Volume Alert Bot",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.9",
+    "ethers": "^6.13.4"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
