@@ -1,4 +1,3 @@
-const { ethers } = require('ethers');
 const axios = require('axios');
 const http = require('http');
 
@@ -7,116 +6,67 @@ const http = require('http');
 // ==========================================
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
-const BSC_RPC_URL = process.env.BSC_RPC_URL;
 
-if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || !BSC_RPC_URL) {
-  console.error('❌ Error: Missing required environment variables: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, BSC_RPC_URL');
+if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
+  console.error('❌ Error: Missing required environment variables: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID');
   process.exit(1);
 }
 
 const PORT = process.env.PORT || 10000;
 
-// BSC Core Contract Addresses
-const WBNB_ADDRESS = '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c';
+// Free APIs (BSC Network)
+const GECKO_NEW_POOLS_URL = 'https://api.geckoterminal.com/api/v2/networks/bsc/new_pools?include=base_token,dex&page=1';
+const GECKO_TOKEN_PRICE_BASE_URL = 'https://api.geckoterminal.com/api/v2/simple/networks/bsc/token_price';
+const GOPLUS_BSC_URL = 'https://api.gopluslabs.io/api/v1/token_security/56';
+
+// Special Addresses to Exclude from Top 10 Holders Calculation
 const FOUR_MEME_MANAGER = '0x5c952063c7fc8610ffdb798152d69f0b9550762b';
-const PANCAKE_V2_FACTORY = '0xca143ce32fe78f1f7019d7d551a6402fc5350c73';
-const PANCAKE_V3_FACTORY = '0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865';
 const DEAD_ADDRESS = '0x000000000000000000000000000000000000dead';
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
-// Event Signatures & Topics
-const FOUR_MEME_IFACE = new ethers.Interface([
-  'event TokenCreate(address creator, address token, uint256 requestId, string name, string symbol, uint256 totalSupply, uint256 launchTime, uint256 launchFee)',
-  'event TokenPurchase(address token, address account, uint256 price, uint256 amount, uint256 cost, uint256 fee, uint256 offers, uint256 funds)',
-  'event TokenSale(address token, address account, uint256 price, uint256 amount, uint256 cost, uint256 fee, uint256 offers, uint256 funds)',
-  'event LiquidityAdded(address base, uint256 offers, address quote, uint256 funds)',
-]);
+// Discovery & Filter Thresholds
+const DISCOVERY_INTERVAL_MS = 45 * 1000;          // Poll new_pools every 45s
+const MAX_TOKEN_AGE_MINUTES = 45;                 // Age < 45 minutes
+const MIN_M5_VOLUME_USD = 1000;                   // 5m volume > $1,000
+const MIN_M5_BUYS = 5;                            // 5m buys >= 5
 
-const PANCAKE_FACTORY_IFACE = new ethers.Interface([
-  'event PairCreated(address indexed token0, address indexed token1, address pair, uint256 allPairsLength)',
-  'event PoolCreated(address indexed token0, address indexed token1, uint24 indexed fee, int24 tickSpacing, address pool)',
-]);
+// GoPlus Security Thresholds
+const MAX_TAX_PERCENT = 5;                        // Buy & Sell tax <= 5%
+const MAX_TOP10_PERCENT = 25;                     // Top 10 holders < 25%
+const REJECT_COOLDOWN_MS = 5 * 60 * 1000;         // Avoid re-checking rejected coins for 5m
 
-const PANCAKE_SWAP_IFACE = new ethers.Interface([
-  'event Swap(address indexed sender, uint256 amount0In, uint256 amount1In, uint256 amount0Out, uint256 amount1Out, address indexed to)',
-  'event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint128 protocolFeesToken0, uint128 protocolFeesToken1)',
-]);
+// Hard Sleep After Sending Alert
+const HARD_PAUSE_DURATION_MS = 10 * 60 * 1000;    // 10 minutes hard sleep
 
-const TOKEN_CREATE_TOPIC = ethers.id('TokenCreate(address,address,uint256,string,string,uint256,uint256,uint256)');
-const TOKEN_PURCHASE_TOPIC = ethers.id('TokenPurchase(address,address,uint256,uint256,uint256,uint256,uint256,uint256)');
-const LIQUIDITY_ADDED_TOPIC = ethers.id('LiquidityAdded(address,uint256,address,uint256)');
-
-const PAIR_CREATED_TOPIC = ethers.id('PairCreated(address,address,address,uint256)');
-const POOL_CREATED_TOPIC = ethers.id('PoolCreated(address,address,uint24,int24,address)');
-
-const PANCAKE_V2_SWAP_TOPIC = '0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822';
-const PANCAKE_V3_SWAP_TOPIC = '0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83';
-
-// External Free APIs
-const GOPLUS_BSC_URL = 'https://api.gopluslabs.io/api/v1/token_security/56';
-const GECKOTERMINAL_BSC_PRICE_URL = 'https://api.geckoterminal.com/api/v2/simple/networks/bsc/token_price';
-
-// Top 1 of 6 Batch & Safety Thresholds
-const MOMENTUM_WINDOW_MS = 3 * 60 * 1000;          // 3-minute sliding window
-const PREFILTER_MIN_BUY_TXS = 6;                   // Candidate threshold: >= 6 buys in 3m
-const MIN_UNIQUE_BUYERS = 6;                       // Safety threshold: >= 6 distinct buyers
-const MAX_TOP10_PERCENT = 25;                      // Safety threshold: Top 10 <= 25%
-const MAX_TAX_PERCENT = 5;                         // Safety threshold: Buy/Sell tax <= 5%
-const MAX_TOKEN_AGE_MINUTES = 45;                  // Max token age to consider
-
-// Batch & Sleep Timers
-const MAX_BATCH_CHECKS = 6;                        // Inspect max 6 candidates per batch
-const BATCH_MAX_DURATION_MS = 4 * 60 * 1000;       // Max 4 minutes per batch cycle
-const HARD_PAUSE_DURATION_MS = 10 * 60 * 1000;     // 10 minutes hard sleep after winning alert
-const BATCH_REST_DURATION_MS = 2 * 60 * 1000;      // 2 minutes rest if 0 of 6 qualify
-
-// Multiplier Tracker Settings (Free GeckoTerminal API)
+// Multiplier Tracker Settings
 const MULTIPLIER_LEVELS = [1.5, 2, 3, 5, 8, 10, 15, 20, 50];
-const MULTIPLIER_CHECK_INTERVAL_MS = 30 * 1000;
+const MULTIPLIER_CHECK_INTERVAL_MS = 45 * 1000;   // Every 45s
 const MULTIPLIER_TRACK_DURATION_MS = 3 * 60 * 60 * 1000; // 3 hours
 const GECKO_BATCH_SIZE = 30;
 
-// Memory & Reconnect Settings
-const RPC_POLLING_INTERVAL_MS = 3000;              // 3s (BSC block time)
-const RECONNECT_DELAY_MS = 5000;
+// GeckoTerminal Rate-Limit Guard (Anti-429)
+const GECKO_MIN_SPACING_MS = 15 * 1000;           // At least 15s between any two GeckoTerminal calls
+const GECKO_429_COOLDOWN_MS = 65 * 1000;          // Pause GeckoTerminal calls 65s if 429 occurs
+
+// Cleanup Interval
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
-const POOL_PRUNE_INTERVAL_MS = 2 * 60 * 1000;
-const MAX_TOKEN_RETENTION_MS = 60 * 60 * 1000;
-const MAX_ACTIVE_POOLS = 60;
 
 // In-Memory State
-const tokens = new Map();                 // tokenLower -> tokenState
-const poolToToken = new Map();            // poolLower -> { tokenAddress, version, wbnbIsToken0 }
-const activePools = new Set();            // poolLower monitored via batched eth_getLogs
-const alertedTokens = new Set();          // tokenLower
-const trackedTokens = new Map();          // tokenLower -> { messageId, symbol, initialMC, totalSupply, alertTime, lastMultiplier }
-
-const batchCheckedTokens = new Set();     // tokenLower (max 6)
-const batchQualifiedCandidates = [];      // Qualified candidates competing for Top 1 BNB volume
-
-let batchStartedAt = 0;
-let batchTimeoutTimer = null;
-let batchDeadlineReached = false;
-let isFinalizingBatch = false;
+const alertedTokens = new Set();                  // tokenLower
+const rejectedTokensCache = new Map();            // tokenLower -> rejectedAt timestamp
+const trackedTokens = new Map();                  // tokenLower -> { messageId, symbol, initialMC, initialPriceUsd, totalSupply, alertTime, lastMultiplier }
 
 let isSleeping = false;
 let sleepUntil = 0;
-let sleepReason = 'none';                 // 'alert_pause_10m' | 'batch_rest_2m' | 'none'
 let sleepTimer = null;
 
-let isInspectingToken = false;
+let isScanningNewPools = false;
 let isCheckingMultipliers = false;
 
-// Ethers JsonRpcProvider Polling State
-let provider = null;
-let blockListenerAttached = false;
-let lastPolledBlock = 0;
-let isPollingBlocks = false;
-let consecutiveRpcErrors = 0;
-let reconnectTimer = null;
-
-// BNB Price Cache
-let cachedBnbPrice = { price: 0, updatedAt: 0 };
+// GeckoTerminal Shared Rate-Limit State
+let lastGeckoCallAt = 0;
+let geckoRateLimitUntil = 0;
+let geckoRequestLock = Promise.resolve();
 
 // ==========================================
 // 2. Helper Functions
@@ -128,12 +78,6 @@ function sleep(ms) {
 function getSleepRemainingMinutes() {
   if (!isSleeping || sleepUntil <= Date.now()) return 0;
   return Number(((sleepUntil - Date.now()) / 60000).toFixed(1));
-}
-
-function getBatchRemainingMinutes() {
-  if (isSleeping || batchStartedAt <= 0) return 0;
-  const remaining = BATCH_MAX_DURATION_MS - (Date.now() - batchStartedAt);
-  return Math.max(0, Number((remaining / 60000).toFixed(1)));
 }
 
 function escapeHtml(text) {
@@ -155,6 +99,18 @@ function formatUsd(amount) {
     if (amount >= 1_000_000) return `$${(amount / 1_000_000).toFixed(2)}M`;
     if (amount >= 1_000) return `$${(amount / 1_000).toFixed(2)}K`;
     return `$${amount.toFixed(0)}`;
+  } catch (err) {
+    return '$0';
+  }
+}
+
+function formatPriceUsd(price) {
+  try {
+    if (!Number.isFinite(price) || price <= 0) return '$0';
+    if (price >= 1) return `$${price.toFixed(4)}`;
+    if (price >= 0.01) return `$${price.toFixed(5)}`;
+    if (price >= 0.0001) return `$${price.toFixed(6)}`;
+    return `$${price.toFixed(8)}`;
   } catch (err) {
     return '$0';
   }
@@ -185,101 +141,60 @@ function formatElapsedTime(alertTime) {
   }
 }
 
-function toChecksumSafe(address) {
-  try {
-    return ethers.getAddress(address);
-  } catch (_) {
-    return address;
-  }
-}
-
 // ==========================================
-// 3. Free Price APIs (GeckoTerminal + Fallbacks)
+// 3. Centralized GeckoTerminal Request Guard (Anti-429)
 // ==========================================
-async function fetchGeckoBscPricesUsd(addresses) {
-  const priceMap = new Map();
-  try {
-    if (!Array.isArray(addresses) || addresses.length === 0) return priceMap;
-
-    const normalized = [...new Set(addresses.map((a) => String(a).toLowerCase()))];
-
-    for (let i = 0; i < normalized.length; i += GECKO_BATCH_SIZE) {
-      const chunk = normalized.slice(i, i + GECKO_BATCH_SIZE);
-      try {
-        const res = await axios.get(`${GECKOTERMINAL_BSC_PRICE_URL}/${chunk.join(',')}`, {
-          headers: { Accept: 'application/json' },
-          timeout: 7000,
-        });
-
-        const tokenPrices = res?.data?.data?.attributes?.token_prices;
-        if (tokenPrices && typeof tokenPrices === 'object') {
-          for (const addr of chunk) {
-            const p = Number(tokenPrices[addr]);
-            if (Number.isFinite(p) && p > 0) {
-              priceMap.set(addr, p);
-            }
-          }
-        }
-      } catch (err) {
-        console.error('⚠️ GeckoTerminal price fetch failed:', err.message);
-      }
-    }
-  } catch (err) {
-    console.error('⚠️ Error in fetchGeckoBscPricesUsd:', err.message);
-  }
-  return priceMap;
-}
-
-async function getBnbPriceUsd() {
-  try {
-    const now = Date.now();
-    if (cachedBnbPrice.price > 0 && now - cachedBnbPrice.updatedAt < 60 * 1000) {
-      return cachedBnbPrice.price;
-    }
-
-    const geckoPrices = await fetchGeckoBscPricesUsd([WBNB_ADDRESS]);
-    const wbnbPrice = geckoPrices.get(WBNB_ADDRESS);
-    if (wbnbPrice > 0) {
-      cachedBnbPrice = { price: wbnbPrice, updatedAt: now };
-      return wbnbPrice;
-    }
-
+function geckoGet(url) {
+  const run = async () => {
     try {
-      const resBinance = await axios.get('https://api.binance.com/api/v3/ticker/price?symbol=BNBUSDT', {
-        timeout: 5000,
+      const now = Date.now();
+      if (now < geckoRateLimitUntil) {
+        const waitLeft = Math.ceil((geckoRateLimitUntil - now) / 1000);
+        console.log(`⏳ Skipping GeckoTerminal call (429 cooldown: ${waitLeft}s left)`);
+        return null;
+      }
+
+      const elapsed = now - lastGeckoCallAt;
+      if (elapsed < GECKO_MIN_SPACING_MS) {
+        await sleep(GECKO_MIN_SPACING_MS - elapsed);
+      }
+
+      if (Date.now() < geckoRateLimitUntil) {
+        return null;
+      }
+
+      lastGeckoCallAt = Date.now();
+      const response = await axios.get(url, {
+        headers: {
+          Accept: 'application/json;version=20230203',
+          'User-Agent': 'Mozilla/5.0 (compatible; BscVolumeMonitor/1.0)',
+        },
+        timeout: 10000,
       });
-      const p = Number(resBinance?.data?.price);
-      if (p > 0) {
-        cachedBnbPrice = { price: p, updatedAt: now };
-        return p;
-      }
-    } catch (_) {}
 
-    try {
-      const resCg = await axios.get(
-        'https://api.coingecko.com/api/v3/simple/price?ids=binancecoin&vs_currencies=usd',
-        { timeout: 5000 }
-      );
-      const p = Number(resCg?.data?.binancecoin?.usd);
-      if (p > 0) {
-        cachedBnbPrice = { price: p, updatedAt: now };
-        return p;
+      return response.data;
+    } catch (err) {
+      if (err.response?.status === 429) {
+        geckoRateLimitUntil = Date.now() + GECKO_429_COOLDOWN_MS;
+        console.warn(`⚠️ GeckoTerminal 429 Too Many Requests. Cooling down for ${GECKO_429_COOLDOWN_MS / 1000}s...`);
+      } else {
+        console.error('⚠️ GeckoTerminal request failed:', err.message);
       }
-    } catch (_) {}
+      return null;
+    }
+  };
 
-    return cachedBnbPrice.price || 0;
-  } catch (err) {
-    console.error('⚠️ Unexpected error in getBnbPriceUsd:', err.message);
-    return cachedBnbPrice.price || 0;
-  }
+  const next = geckoRequestLock.then(run, run);
+  geckoRequestLock = next.catch(() => null);
+  return next;
 }
 
 // ==========================================
 // 4. GoPlus Security API Analysis (BSC Chain 56)
 // ==========================================
-async function analyzeTokenWithGoPlus(token) {
+async function analyzeTokenWithGoPlus(candidate) {
   try {
-    const addrLower = token.address.toLowerCase();
+    const addrLower = candidate.tokenAddress.toLowerCase();
     const res = await axios.get(GOPLUS_BSC_URL, {
       params: { contract_addresses: addrLower },
       timeout: 8000,
@@ -291,20 +206,22 @@ async function analyzeTokenWithGoPlus(token) {
 
     const sec = res.data.result[addrLower];
 
-    if ((!token.name || token.name === 'Unknown Token') && sec.token_name) {
-      token.name = sec.token_name;
+    if ((!candidate.name || candidate.name === 'Unknown Token') && sec.token_name) {
+      candidate.name = sec.token_name;
     }
-    if ((!token.symbol || token.symbol === 'UNKNOWN') && sec.token_symbol) {
-      token.symbol = sec.token_symbol;
+    if ((!candidate.symbol || candidate.symbol === 'UNKNOWN') && sec.token_symbol) {
+      candidate.symbol = sec.token_symbol;
     }
     if (Number(sec.total_supply) > 0) {
-      token.totalSupply = Number(sec.total_supply);
+      candidate.totalSupply = Number(sec.total_supply);
     }
 
+    // 1. Honeypot check
     if (sec.is_honeypot !== '0') {
       return { passed: false, reason: `Honeypot detected (is_honeypot=${sec.is_honeypot})` };
     }
 
+    // 2. Buy & Sell tax check (<= 5%)
     if (sec.buy_tax === undefined || sec.buy_tax === '' || sec.sell_tax === undefined || sec.sell_tax === '') {
       return { passed: false, reason: 'Buy/Sell tax not verified by GoPlus' };
     }
@@ -323,6 +240,7 @@ async function analyzeTokenWithGoPlus(token) {
       };
     }
 
+    // 3. Top 10 Holders check (< 25%, excluding LP / Four.meme / Burn addresses)
     if (!Array.isArray(sec.holders) || sec.holders.length === 0) {
       return { passed: false, reason: 'Holders list unavailable' };
     }
@@ -331,10 +249,8 @@ async function analyzeTokenWithGoPlus(token) {
       FOUR_MEME_MANAGER,
       ZERO_ADDRESS,
       DEAD_ADDRESS,
+      candidate.poolAddress.toLowerCase(),
     ]);
-    if (token.poolAddress) {
-      excludedAddresses.add(token.poolAddress.toLowerCase());
-    }
     if (Array.isArray(sec.dex)) {
       for (const dexItem of sec.dex) {
         if (dexItem?.pair) {
@@ -361,10 +277,10 @@ async function analyzeTokenWithGoPlus(token) {
     }
 
     const top10Percent = nonLpHolders.reduce((sum, p) => sum + p, 0);
-    if (top10Percent > MAX_TOP10_PERCENT) {
+    if (top10Percent >= MAX_TOP10_PERCENT) {
       return {
         passed: false,
-        reason: `Top 10 holders too concentrated (${top10Percent.toFixed(2)}% > ${MAX_TOP10_PERCENT}%)`,
+        reason: `Top 10 holders too concentrated (${top10Percent.toFixed(2)}% >= ${MAX_TOP10_PERCENT}%)`,
       };
     }
 
@@ -380,188 +296,69 @@ async function analyzeTokenWithGoPlus(token) {
 }
 
 // ==========================================
-// 5. Pool Tracking, Batch Cycle & Sleep Control
+// 5. Hard Sleep Control (10 Minutes After Alert)
 // ==========================================
-function addPoolToWatch(poolAddress) {
+function activateHardSleep() {
   try {
-    if (isSleeping || batchDeadlineReached || isFinalizingBatch) return;
-    const poolLower = poolAddress.toLowerCase();
-    if (activePools.has(poolLower)) return;
-
-    if (activePools.size >= MAX_ACTIVE_POOLS) {
-      const oldestPool = activePools.values().next().value;
-      activePools.delete(oldestPool);
-    }
-    activePools.add(poolLower);
-  } catch (err) {
-    console.error(`⚠️ Error adding pool ${poolAddress}:`, err.message);
-  }
-}
-
-function removePoolFromWatch(poolAddress) {
-  try {
-    if (!poolAddress) return;
-    activePools.delete(String(poolAddress).toLowerCase());
-  } catch (err) {
-    console.error(`⚠️ Error removing pool ${poolAddress}:`, err.message);
-  }
-}
-
-function attachBlockListener() {
-  try {
-    if (!provider || blockListenerAttached) return;
-    lastPolledBlock = 0;
-    provider.on('block', onNewBlock);
-    blockListenerAttached = true;
-  } catch (err) {
-    console.error('⚠️ Error attaching block listener:', err.message);
-  }
-}
-
-function detachBlockListener() {
-  try {
-    if (!provider || !blockListenerAttached) return;
-    provider.off('block', onNewBlock);
-    blockListenerAttached = false;
-    lastPolledBlock = 0;
-  } catch (err) {
-    console.error('⚠️ Error detaching block listener:', err.message);
-  }
-}
-
-function startNewSearchCycle() {
-  try {
-    if (batchTimeoutTimer) {
-      clearTimeout(batchTimeoutTimer);
-      batchTimeoutTimer = null;
-    }
-    if (sleepTimer) {
-      clearTimeout(sleepTimer);
-      sleepTimer = null;
-    }
-
-    isSleeping = false;
-    sleepUntil = 0;
-    sleepReason = 'none';
-    batchDeadlineReached = false;
-    isFinalizingBatch = false;
-    batchCheckedTokens.clear();
-    batchQualifiedCandidates.length = 0;
-    batchStartedAt = Date.now();
-
-    attachBlockListener();
-
-    batchTimeoutTimer = setTimeout(() => {
-      onBatchTimeout();
-    }, BATCH_MAX_DURATION_MS);
-
-    console.log(
-      `🔥 Started new BSC Top-1-of-${MAX_BATCH_CHECKS} batch cycle (max ${BATCH_MAX_DURATION_MS / 60000}m duration).`
-    );
-  } catch (err) {
-    console.error('⚠️ Error in startNewSearchCycle:', err.message);
-  }
-}
-
-function onBatchTimeout() {
-  try {
-    batchTimeoutTimer = null;
-    if (isSleeping || isFinalizingBatch) return;
-
-    batchDeadlineReached = true;
-    console.log(
-      `⏰ 4-minute batch deadline reached (${batchCheckedTokens.size}/${MAX_BATCH_CHECKS} checked, ${batchQualifiedCandidates.length} qualified).`
-    );
-
-    if (!isInspectingToken) {
-      finalizeBatch();
-    }
-  } catch (err) {
-    console.error('⚠️ Error in onBatchTimeout:', err.message);
-  }
-}
-
-function enterSleepMode(durationMs, reason) {
-  try {
-    if (batchTimeoutTimer) {
-      clearTimeout(batchTimeoutTimer);
-      batchTimeoutTimer = null;
-    }
-
     isSleeping = true;
-    sleepUntil = Date.now() + durationMs;
-    sleepReason = reason;
-    batchDeadlineReached = false;
-    isFinalizingBatch = false;
-
-    detachBlockListener();
-    activePools.clear();
-    tokens.clear();
-    poolToToken.clear();
-    batchCheckedTokens.clear();
-    batchQualifiedCandidates.length = 0;
+    sleepUntil = Date.now() + HARD_PAUSE_DURATION_MS;
 
     if (sleepTimer) {
       clearTimeout(sleepTimer);
     }
 
-    const minutes = Math.round(durationMs / 60000);
     console.log(
-      `😴 Sleep mode activated (${reason}) for ${minutes} minutes. RPC polling paused; multiplier tracker remains active.`
+      `😴 Hard sleep activated for ${HARD_PAUSE_DURATION_MS / 60000} minutes. New pool scanning paused; multiplier tracker remains active.`
     );
 
     sleepTimer = setTimeout(() => {
-      sleepTimer = null;
-      startNewSearchCycle();
-    }, durationMs);
+      try {
+        isSleeping = false;
+        sleepUntil = 0;
+        sleepTimer = null;
+        console.log('🔥 Bot woke up from 10-minute sleep! Resuming BSC new pools scanning...');
+      } catch (err) {
+        console.error('⚠️ Error waking up from sleep:', err.message);
+      }
+    }, HARD_PAUSE_DURATION_MS);
   } catch (err) {
-    console.error('⚠️ Error in enterSleepMode:', err.message);
+    console.error('⚠️ Error in activateHardSleep:', err.message);
   }
 }
 
 // ==========================================
-// 6. Telegram Alerts & GeckoTerminal Multiplier Tracker
+// 6. Telegram Alerts & Multiplier Tracker
 // ==========================================
-async function sendTelegramAlert(data) {
+async function sendTelegramAlert(candidate, security) {
   try {
-    const {
-      token,
-      buyVolumeBnb,
-      buyCount,
-      uniqueBuyersCount,
-      marketCapUsd,
-      ageMinutes,
-      security,
-      batchCheckedCount,
-      batchQualifiedCount,
-    } = data;
-
-    const checksumCA = toChecksumSafe(token.address);
-    const safeName = escapeHtml(token.name || 'Unknown Token');
-    const safeSymbol = escapeHtml(token.symbol || 'UNKNOWN');
-    const stageBadge = escapeHtml(token.source || 'BSC Launch');
+    const safeName = escapeHtml(candidate.name || 'Unknown Token');
+    const safeSymbol = escapeHtml(candidate.symbol || 'UNKNOWN');
+    const safeDex = escapeHtml(candidate.dexName || 'BSC DEX');
+    const tokenAddr = candidate.tokenAddress;
+    const poolAddr = candidate.poolAddress;
 
     const message = [
       `🟡🚨 <b>NEW BNB VOLUME ALERT!</b> 🚨🟡`,
-      `🏆 <b>${safeName} ($${safeSymbol})</b> — <i>Top 1 of ${batchCheckedCount} (${batchQualifiedCount} qualified)</i>`,
-      `📌 <i>${stageBadge}</i>`,
+      `🏆 <b>${safeName} ($${safeSymbol})</b>`,
+      `📌 <i>DEX: ${safeDex}</i>`,
       ``,
-      `💰 <b>Buy Volume (Last 3m):</b> <code>${buyVolumeBnb.toFixed(3)} BNB</code>`,
-      `📊 <b>Buy Txs:</b> <code>${buyCount}</code> | 👛 <b>Unique Buyers:</b> <code>${uniqueBuyersCount}</code>`,
-      `💎 <b>Market Cap (MC):</b> <code>${formatUsd(marketCapUsd)}</code>`,
-      `⏱ <b>Token Age:</b> <code>${ageMinutes.toFixed(1)} min</code>`,
+      `💵 <b>Price (USD):</b> <code>${formatPriceUsd(candidate.priceUsd)}</code>`,
+      `💎 <b>Market Cap (MC):</b> <code>${formatUsd(candidate.marketCapUsd)}</code>`,
+      `💰 <b>Volume (Last 5m):</b> <code>${formatUsd(candidate.volumeM5)}</code>`,
+      `📊 <b>5m Txs:</b> <code>${candidate.buysM5} Buys / ${candidate.sellsM5} Sells</code>`,
+      `⏱ <b>Pool Age:</b> <code>${candidate.ageMinutes.toFixed(1)} min</code>`,
       ``,
       `🛡 <b>GoPlus Security:</b> <code>Safe ✅ (Not Honeypot)</code>`,
       `👥 <b>Top 10 Holders:</b> <code>${security.top10Percent.toFixed(2)}%</code>`,
       `⚖️ <b>Taxes:</b> <code>Buy: ${security.buyTaxPercent.toFixed(1)}% | Sell: ${security.sellTaxPercent.toFixed(1)}%</code>`,
       ``,
       `📋 <b>Contract Address (CA):</b>`,
-      `<code>${checksumCA}</code>`,
+      `<code>${tokenAddr}</code>`,
       ``,
       `🔗 <b>Quick Links:</b>`,
-      `<a href="https://four.meme/token/${checksumCA}">Four.meme</a> • ` +
-        `<a href="https://dexscreener.com/bsc/${checksumCA}">DexScreener (BSC)</a> • ` +
-        `<a href="https://gmgn.ai/bsc/token/${checksumCA}">GMGN (BSC)</a>`,
+      `<a href="https://four.meme/token/${tokenAddr}">Four.meme</a> • ` +
+        `<a href="https://www.geckoterminal.com/bsc/pools/${poolAddr}">GeckoTerminal</a> • ` +
+        `<a href="https://gmgn.ai/bsc/token/${tokenAddr}">GMGN (BSC)</a>`,
     ].join('\n');
 
     const url = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`;
@@ -577,7 +374,9 @@ async function sendTelegramAlert(data) {
     );
 
     const messageId = response?.data?.result?.message_id || null;
-    console.log(`✅ BSC Winner alert sent: $${token.symbol} (${checksumCA}) [msg_id: ${messageId}]`);
+    console.log(
+      `✅ BSC alert sent: $${candidate.symbol} (${tokenAddr}) | 5m Vol: ${formatUsd(candidate.volumeM5)} [msg_id: ${messageId}]`
+    );
     return messageId;
   } catch (err) {
     console.error(
@@ -619,6 +418,31 @@ async function sendMultiplierReply(tokenAddr, tracker, multiplier, currentMC) {
   }
 }
 
+async function fetchGeckoTokenPrices(addresses) {
+  const priceMap = new Map();
+  try {
+    if (!Array.isArray(addresses) || addresses.length === 0) return priceMap;
+
+    for (let i = 0; i < addresses.length; i += GECKO_BATCH_SIZE) {
+      const chunk = addresses.slice(i, i + GECKO_BATCH_SIZE);
+      const data = await geckoGet(`${GECKO_TOKEN_PRICE_BASE_URL}/${chunk.join(',')}`);
+      const tokenPrices = data?.data?.attributes?.token_prices;
+
+      if (tokenPrices && typeof tokenPrices === 'object') {
+        for (const addr of chunk) {
+          const p = Number(tokenPrices[addr]);
+          if (Number.isFinite(p) && p > 0) {
+            priceMap.set(addr, p);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.error('⚠️ Error in fetchGeckoTokenPrices:', err.message);
+  }
+  return priceMap;
+}
+
 async function checkAllMultipliers() {
   if (isCheckingMultipliers) return;
   isCheckingMultipliers = true;
@@ -638,7 +462,7 @@ async function checkAllMultipliers() {
 
     if (activeAddresses.length === 0) return;
 
-    const pricesMap = await fetchGeckoBscPricesUsd(activeAddresses);
+    const pricesMap = await fetchGeckoTokenPrices(activeAddresses);
     if (pricesMap.size === 0) return;
 
     for (const addr of activeAddresses) {
@@ -648,7 +472,12 @@ async function checkAllMultipliers() {
       const currentPrice = pricesMap.get(addr);
       if (!currentPrice || currentPrice <= 0) continue;
 
-      const currentMC = currentPrice * (tracker.totalSupply || 1_000_000_000);
+      let currentMC = 0;
+      if (tracker.initialPriceUsd > 0) {
+        currentMC = tracker.initialMC * (currentPrice / tracker.initialPriceUsd);
+      } else {
+        currentMC = currentPrice * (tracker.totalSupply || 1_000_000_000);
+      }
 
       let targetLevel = null;
       for (const level of MULTIPLIER_LEVELS) {
@@ -672,669 +501,192 @@ async function checkAllMultipliers() {
   }
 }
 
-function startMultiplierTracker() {
-  setInterval(() => {
-    checkAllMultipliers();
-  }, MULTIPLIER_CHECK_INTERVAL_MS);
-  console.log('📈 Free GeckoTerminal multiplier tracker started (30s interval, always active)');
-}
-
 // ==========================================
-// 7. Top 1 of 6 Evaluation & Batch Finalization
+// 7. GeckoTerminal New Pools Scanner (Top 1 Pick)
 // ==========================================
-async function resolveMarketCapUsd(token) {
+function parseGeckoNewPools(payload) {
+  const candidates = [];
+
   try {
-    const supply = token.totalSupply > 0 ? token.totalSupply : 1_000_000_000;
+    const pools = payload?.data;
+    if (!Array.isArray(pools) || pools.length === 0) return candidates;
 
-    const geckoPrices = await fetchGeckoBscPricesUsd([token.address]);
-    const tokenPriceUsd = geckoPrices.get(token.address.toLowerCase());
-    if (tokenPriceUsd > 0) {
-      return tokenPriceUsd * supply;
-    }
-
-    const bnbUsd = await getBnbPriceUsd();
-    if (bnbUsd > 0 && token.priceInBnb > 0) {
-      return token.priceInBnb * supply * bnbUsd;
-    }
-
-    return 0;
-  } catch (err) {
-    return 0;
-  }
-}
-
-async function resolvePancakeBuyers(recentBuys) {
-  try {
-    const buyers = new Set();
-    const pendingHashes = [];
-
-    for (const buy of recentBuys) {
-      if (!buy.needsSenderLookup && buy.buyer) {
-        buyers.add(buy.buyer);
-      } else if (buy.txHash) {
-        pendingHashes.push(buy);
-      }
-    }
-
-    if (pendingHashes.length > 0 && provider) {
-      const uniqueHashes = [...new Set(pendingHashes.map((b) => b.txHash))];
-      for (let i = 0; i < uniqueHashes.length; i += 3) {
-        const chunk = uniqueHashes.slice(i, i + 3);
-        const txs = await Promise.all(
-          chunk.map((hash) => provider.getTransaction(hash).catch(() => null))
-        );
-        for (let j = 0; j < chunk.length; j++) {
-          const fromAddr = txs[j]?.from?.toLowerCase();
-          if (fromAddr) {
-            buyers.add(fromAddr);
-          }
-        }
-        if (i + 3 < uniqueHashes.length) {
-          await sleep(150);
+    // Build lookup map for included base_token & dex metadata
+    const includedTokens = new Map();
+    const includedDexes = new Map();
+    if (Array.isArray(payload.included)) {
+      for (const item of payload.included) {
+        if (item.type === 'token' && item.id) {
+          includedTokens.set(item.id, item.attributes || {});
+        } else if (item.type === 'dex' && item.id) {
+          includedDexes.set(item.id, item.attributes?.name || item.id);
         }
       }
     }
 
-    return buyers.size;
+    const now = Date.now();
+
+    for (const pool of pools) {
+      const attr = pool?.attributes;
+      if (!attr) continue;
+
+      const baseTokenId = pool?.relationships?.base_token?.data?.id || '';
+      const tokenAddress = baseTokenId.replace(/^bsc_/i, '').toLowerCase();
+      if (!tokenAddress || !tokenAddress.startsWith('0x')) continue;
+
+      if (alertedTokens.has(tokenAddress)) continue;
+
+      const rejectedAt = rejectedTokensCache.get(tokenAddress);
+      if (rejectedAt && now - rejectedAt < REJECT_COOLDOWN_MS) continue;
+
+      const createdMs = Date.parse(attr.pool_created_at);
+      if (!Number.isFinite(createdMs)) continue;
+
+      const ageMinutes = (now - createdMs) / 60000;
+      if (ageMinutes < 0 || ageMinutes >= MAX_TOKEN_AGE_MINUTES) continue;
+
+      const volumeM5 = Number(attr.volume_usd?.m5) || 0;
+      const buysM5 = Number(attr.transactions?.m5?.buys) || 0;
+      const sellsM5 = Number(attr.transactions?.m5?.sells) || 0;
+
+      if (volumeM5 <= MIN_M5_VOLUME_USD || buysM5 < MIN_M5_BUYS) continue;
+
+      const tokenMeta = includedTokens.get(baseTokenId) || {};
+      const dexId = pool?.relationships?.dex?.data?.id || '';
+      const dexName = includedDexes.get(dexId) || dexId || 'BSC DEX';
+
+      const fallbackSymbol = attr.name ? String(attr.name).split('/')[0].trim() : 'UNKNOWN';
+      const priceUsd = Number(attr.base_token_price_usd) || 0;
+      const marketCapUsd = Number(attr.market_cap_usd) || Number(attr.fdv_usd) || 0;
+
+      candidates.push({
+        tokenAddress,
+        poolAddress: String(attr.address || '').toLowerCase(),
+        name: tokenMeta.name || fallbackSymbol,
+        symbol: tokenMeta.symbol || fallbackSymbol,
+        dexName,
+        priceUsd,
+        marketCapUsd,
+        totalSupply: 1_000_000_000,
+        volumeM5,
+        buysM5,
+        sellsM5,
+        ageMinutes,
+      });
+    }
   } catch (err) {
-    console.error('⚠️ Error in resolvePancakeBuyers:', err.message);
-    return 0;
+    console.error('⚠️ Error parsing GeckoTerminal new_pools payload:', err.message);
   }
+
+  // Sort by highest 5m USD volume descending so the first safe coin is Top 1
+  candidates.sort((a, b) => b.volumeM5 - a.volumeM5);
+  return candidates;
 }
 
-async function finalizeBatch() {
-  if (isSleeping || isFinalizingBatch) return;
-  isFinalizingBatch = true;
+async function scanNewBscPools() {
+  if (isSleeping || isScanningNewPools) return;
+  isScanningNewPools = true;
 
   try {
-    if (batchTimeoutTimer) {
-      clearTimeout(batchTimeoutTimer);
-      batchTimeoutTimer = null;
-    }
+    const payload = await geckoGet(GECKO_NEW_POOLS_URL);
+    if (!payload) return;
 
-    detachBlockListener();
-    activePools.clear();
-
-    const checkedCount = batchCheckedTokens.size;
-    const qualifiedCount = batchQualifiedCandidates.length;
-
-    if (qualifiedCount === 0) {
-      console.log(
-        `📉 Batch complete (${checkedCount}/${MAX_BATCH_CHECKS} inspected): 0 tokens passed GoPlus & buyer checks. Resting for 2 minutes...`
-      );
-      enterSleepMode(BATCH_REST_DURATION_MS, 'batch_rest_2m');
+    const candidates = parseGeckoNewPools(payload);
+    if (candidates.length === 0) {
+      console.log('🔎 Scanned BSC new_pools: 0 candidates met age/volume/buy filters.');
       return;
     }
 
-    batchQualifiedCandidates.sort((a, b) => b.buyVolumeBnb - a.buyVolumeBnb);
-    const winner = batchQualifiedCandidates[0];
-    const winnerToken = winner.token;
+    console.log(`🔎 Scanned BSC new_pools: ${candidates.length} active candidates found. Checking security (Top volume first)...`);
 
-    console.log(
-      `🏆 BSC Batch Winner: $${winnerToken.symbol} (${winnerToken.address}) with ${winner.buyVolumeBnb.toFixed(3)} BNB out of ${qualifiedCount} qualified (${checkedCount} inspected).`
-    );
+    for (const candidate of candidates) {
+      if (isSleeping) break;
 
-    const marketCapUsd = await resolveMarketCapUsd(winnerToken);
-    const ageMinutes = (Date.now() - winnerToken.createdAt) / (60 * 1000);
-
-    const messageId = await sendTelegramAlert({
-      token: winnerToken,
-      buyVolumeBnb: winner.buyVolumeBnb,
-      buyCount: winner.buyCount,
-      uniqueBuyersCount: winner.uniqueBuyersCount,
-      marketCapUsd,
-      ageMinutes,
-      security: winner.security,
-      batchCheckedCount: checkedCount,
-      batchQualifiedCount: qualifiedCount,
-    });
-
-    if (messageId) {
-      alertedTokens.add(winnerToken.address.toLowerCase());
-
-      if (marketCapUsd > 0) {
-        trackedTokens.set(winnerToken.address.toLowerCase(), {
-          messageId,
-          symbol: winnerToken.symbol || 'UNKNOWN',
-          initialMC: marketCapUsd,
-          totalSupply: winnerToken.totalSupply || 1_000_000_000,
-          alertTime: Date.now(),
-          lastMultiplier: 1,
-        });
+      const security = await analyzeTokenWithGoPlus(candidate);
+      if (!security.passed) {
+        console.log(`🚫 GoPlus rejected $${candidate.symbol} (${candidate.tokenAddress}): ${security.reason}`);
+        rejectedTokensCache.set(candidate.tokenAddress, Date.now());
+        await sleep(300);
+        continue;
       }
 
-      enterSleepMode(HARD_PAUSE_DURATION_MS, 'alert_pause_10m');
-    } else {
-      enterSleepMode(BATCH_REST_DURATION_MS, 'telegram_error_rest_2m');
-    }
-  } catch (err) {
-    console.error('⚠️ Error in finalizeBatch:', err.message);
-    enterSleepMode(BATCH_REST_DURATION_MS, 'batch_error_rest_2m');
-  } finally {
-    isFinalizingBatch = false;
-  }
-}
+      // Update marketCapUsd if GeckoTerminal lacked FDV/MC and GoPlus gave totalSupply
+      if (candidate.marketCapUsd <= 0 && candidate.priceUsd > 0 && candidate.totalSupply > 0) {
+        candidate.marketCapUsd = candidate.priceUsd * candidate.totalSupply;
+      }
 
-function triggerNextWaitingCandidate() {
-  try {
-    if (isSleeping || batchDeadlineReached || isFinalizingBatch || isInspectingToken) return;
-    if (batchCheckedTokens.size >= MAX_BATCH_CHECKS) return;
+      const messageId = await sendTelegramAlert(candidate, security);
+      if (messageId) {
+        alertedTokens.add(candidate.tokenAddress);
 
-    const now = Date.now();
-    for (const [addrLower, token] of tokens.entries()) {
-      if (alertedTokens.has(addrLower) || batchCheckedTokens.has(addrLower)) continue;
-      if ((now - token.createdAt) / 60000 >= MAX_TOKEN_AGE_MINUTES) continue;
+        if (candidate.marketCapUsd > 0) {
+          trackedTokens.set(candidate.tokenAddress, {
+            messageId,
+            symbol: candidate.symbol || 'UNKNOWN',
+            initialMC: candidate.marketCapUsd,
+            initialPriceUsd: candidate.priceUsd,
+            totalSupply: candidate.totalSupply || 1_000_000_000,
+            alertTime: Date.now(),
+            lastMultiplier: 1,
+          });
+        }
 
-      token.recentBuys = token.recentBuys.filter((b) => now - b.timestamp <= MOMENTUM_WINDOW_MS);
-      if (token.recentBuys.length >= PREFILTER_MIN_BUY_TXS) {
-        evaluateTokenCandidate(token);
+        // Enter 10-minute hard sleep after sending the Top 1 alert
+        activateHardSleep();
         break;
       }
     }
   } catch (err) {
-    console.error('⚠️ Error in triggerNextWaitingCandidate:', err.message);
-  }
-}
-
-async function evaluateTokenCandidate(token) {
-  const addrLower = token?.address?.toLowerCase();
-  if (!addrLower) return;
-
-  if (
-    isSleeping ||
-    batchDeadlineReached ||
-    isFinalizingBatch ||
-    isInspectingToken ||
-    alertedTokens.has(addrLower) ||
-    batchCheckedTokens.has(addrLower) ||
-    batchCheckedTokens.size >= MAX_BATCH_CHECKS
-  ) {
-    return;
-  }
-
-  const now = Date.now();
-  if ((now - token.createdAt) / 60000 >= MAX_TOKEN_AGE_MINUTES) {
-    if (token.poolAddress) removePoolFromWatch(token.poolAddress);
-    return;
-  }
-
-  token.recentBuys = token.recentBuys.filter((b) => now - b.timestamp <= MOMENTUM_WINDOW_MS);
-  if (token.recentBuys.length < PREFILTER_MIN_BUY_TXS) return;
-
-  isInspectingToken = true;
-  batchCheckedTokens.add(addrLower);
-  if (token.poolAddress) removePoolFromWatch(token.poolAddress);
-
-  const checkNumber = batchCheckedTokens.size;
-
-  try {
-    console.log(
-      `🔍 [Batch ${checkNumber}/${MAX_BATCH_CHECKS}] Inspecting ${token.symbol} (${addrLower}) with ${token.recentBuys.length} buys in 3m...`
-    );
-
-    const buysSnapshot = [...token.recentBuys];
-    const buyVolumeBnb = buysSnapshot.reduce((sum, b) => sum + (b.bnbAmount || 0), 0);
-    const uniqueBuyersCount = await resolvePancakeBuyers(buysSnapshot);
-
-    if (isSleeping) return;
-
-    if (uniqueBuyersCount < MIN_UNIQUE_BUYERS) {
-      console.log(
-        `⏭️ [Batch ${checkNumber}/${MAX_BATCH_CHECKS}] Rejected ${token.symbol} (${addrLower}): Unique Buyers = ${uniqueBuyersCount} (req >= ${MIN_UNIQUE_BUYERS}) | Vol = ${buyVolumeBnb.toFixed(3)} BNB`
-      );
-      return;
-    }
-
-    const security = await analyzeTokenWithGoPlus(token);
-    if (!security.passed) {
-      console.log(
-        `🚫 [Batch ${checkNumber}/${MAX_BATCH_CHECKS}] GoPlus rejected ${token.symbol} (${addrLower}): ${security.reason}`
-      );
-      return;
-    }
-
-    batchQualifiedCandidates.push({
-      token,
-      buyVolumeBnb,
-      buyCount: buysSnapshot.length,
-      uniqueBuyersCount,
-      security,
-    });
-
-    console.log(
-      `✅ [Batch ${checkNumber}/${MAX_BATCH_CHECKS}] Qualified ${token.symbol} (${addrLower}): Vol = ${buyVolumeBnb.toFixed(3)} BNB | Buyers = ${uniqueBuyersCount} | Top 10 = ${security.top10Percent.toFixed(2)}% | Tax = ${security.buyTaxPercent.toFixed(1)}%/${security.sellTaxPercent.toFixed(1)}%`
-    );
-  } catch (err) {
-    console.error(`⚠️ Error in evaluateTokenCandidate (${addrLower}):`, err.message);
+    console.error('⚠️ Error in scanNewBscPools:', err.message);
   } finally {
-    isInspectingToken = false;
-
-    if (!isSleeping && !isFinalizingBatch) {
-      if (batchDeadlineReached || batchCheckedTokens.size >= MAX_BATCH_CHECKS) {
-        finalizeBatch();
-      } else {
-        setImmediate(() => triggerNextWaitingCandidate());
-      }
-    }
+    isScanningNewPools = false;
   }
+}
+
+function startSchedulers() {
+  // Initial scan shortly after startup
+  setTimeout(() => {
+    scanNewBscPools();
+  }, 2000);
+
+  // Scan new_pools every 45 seconds
+  setInterval(() => {
+    scanNewBscPools();
+  }, DISCOVERY_INTERVAL_MS);
+
+  // Stagger Multiplier Tracker by ~22 seconds so both timers never collide on GeckoTerminal
+  setTimeout(() => {
+    checkAllMultipliers();
+    setInterval(() => {
+      checkAllMultipliers();
+    }, MULTIPLIER_CHECK_INTERVAL_MS);
+  }, 22 * 1000);
+
+  console.log('⏱️ Schedulers started: New Pools (45s) & Multiplier Tracker (45s, staggered)');
 }
 
 // ==========================================
-// 8. On-Chain Log Handlers (Four.meme & PancakeSwap)
-// ==========================================
-function getOrCreateToken(address, defaults = {}) {
-  const addrLower = address.toLowerCase();
-  if (!tokens.has(addrLower)) {
-    tokens.set(addrLower, {
-      address: addrLower,
-      name: defaults.name || 'Unknown Token',
-      symbol: defaults.symbol || 'UNKNOWN',
-      totalSupply: defaults.totalSupply || 1_000_000_000,
-      decimals: 18,
-      source: defaults.source || 'BSC',
-      poolAddress: defaults.poolAddress || null,
-      createdAt: Date.now(),
-      priceInBnb: 0,
-      recentBuys: [],
-      seenLogs: new Set(),
-    });
-  }
-  return tokens.get(addrLower);
-}
-
-function handleFourMemeLog(log) {
-  try {
-    if (isSleeping || batchDeadlineReached || isFinalizingBatch) return;
-    const topic0 = log.topics?.[0]?.toLowerCase();
-    if (!topic0) return;
-
-    const parsed = FOUR_MEME_IFACE.parseLog({ topics: log.topics, data: log.data });
-    if (!parsed) return;
-
-    const now = Date.now();
-
-    if (parsed.name === 'TokenCreate') {
-      if (batchCheckedTokens.size >= MAX_BATCH_CHECKS) return;
-      const tokenAddr = String(parsed.args.token).toLowerCase();
-      if (alertedTokens.has(tokenAddr) || batchCheckedTokens.has(tokenAddr)) return;
-
-      const totalSupplyHuman = Number(ethers.formatUnits(parsed.args.totalSupply, 18)) || 1_000_000_000;
-      const token = getOrCreateToken(tokenAddr, {
-        name: parsed.args.name,
-        symbol: parsed.args.symbol,
-        totalSupply: totalSupplyHuman,
-        source: 'Four.meme',
-      });
-      token.name = parsed.args.name || token.name;
-      token.symbol = parsed.args.symbol || token.symbol;
-      token.totalSupply = totalSupplyHuman;
-      return;
-    }
-
-    if (parsed.name === 'TokenPurchase') {
-      const tokenAddr = String(parsed.args.token).toLowerCase();
-      if (alertedTokens.has(tokenAddr) || batchCheckedTokens.has(tokenAddr)) return;
-
-      const logKey = `${log.transactionHash}:${log.index}`;
-      const token = getOrCreateToken(tokenAddr, { source: 'Four.meme' });
-      if (token.seenLogs.has(logKey)) return;
-      token.seenLogs.add(logKey);
-
-      const buyer = String(parsed.args.account).toLowerCase();
-      const costBnb = Number(ethers.formatEther(parsed.args.cost));
-      const priceInBnb = Number(ethers.formatEther(parsed.args.price));
-
-      if (priceInBnb > 0) {
-        token.priceInBnb = priceInBnb;
-      }
-
-      if (costBnb > 0) {
-        token.recentBuys.push({
-          buyer,
-          bnbAmount: costBnb,
-          timestamp: now,
-          txHash: log.transactionHash,
-          needsSenderLookup: false,
-        });
-        token.recentBuys = token.recentBuys.filter((b) => now - b.timestamp <= MOMENTUM_WINDOW_MS);
-
-        if (token.recentBuys.length >= PREFILTER_MIN_BUY_TXS) {
-          evaluateTokenCandidate(token);
-        }
-      }
-      return;
-    }
-
-    if (parsed.name === 'LiquidityAdded') {
-      const tokenAddr = String(parsed.args.base).toLowerCase();
-      if (tokens.has(tokenAddr)) {
-        const token = tokens.get(tokenAddr);
-        token.source = 'Four.meme -> PancakeSwap';
-      }
-    }
-  } catch (err) {
-    console.error('⚠️ Error in handleFourMemeLog:', err.message);
-  }
-}
-
-function handlePancakeFactoryLog(log) {
-  try {
-    if (isSleeping || batchDeadlineReached || isFinalizingBatch || batchCheckedTokens.size >= MAX_BATCH_CHECKS) {
-      return;
-    }
-
-    const parsed = PANCAKE_FACTORY_IFACE.parseLog({ topics: log.topics, data: log.data });
-    if (!parsed) return;
-
-    const token0 = String(parsed.args.token0).toLowerCase();
-    const token1 = String(parsed.args.token1).toLowerCase();
-
-    if (token0 !== WBNB_ADDRESS && token1 !== WBNB_ADDRESS) return;
-
-    const wbnbIsToken0 = token0 === WBNB_ADDRESS;
-    const tokenAddr = wbnbIsToken0 ? token1 : token0;
-    if (alertedTokens.has(tokenAddr) || batchCheckedTokens.has(tokenAddr)) return;
-
-    const isV2 = parsed.name === 'PairCreated';
-    const poolAddr = String(isV2 ? parsed.args.pair : parsed.args.pool).toLowerCase();
-    const version = isV2 ? 'V2' : 'V3';
-
-    const token = getOrCreateToken(tokenAddr, {
-      source: isV2 ? 'PancakeSwap V2' : 'PancakeSwap V3',
-      poolAddress: poolAddr,
-    });
-    token.poolAddress = poolAddr;
-    if (token.source === 'Four.meme') {
-      token.source = `Four.meme -> PancakeSwap ${version}`;
-    } else if (token.source === 'BSC') {
-      token.source = `PancakeSwap ${version}`;
-    }
-
-    poolToToken.set(poolAddr, {
-      tokenAddress: tokenAddr,
-      version,
-      wbnbIsToken0,
-    });
-
-    addPoolToWatch(poolAddr);
-  } catch (err) {
-    console.error('⚠️ Error in handlePancakeFactoryLog:', err.message);
-  }
-}
-
-function handlePancakeSwapLog(log) {
-  try {
-    if (isSleeping || batchDeadlineReached || isFinalizingBatch) return;
-
-    const poolAddr = String(log.address).toLowerCase();
-    const poolInfo = poolToToken.get(poolAddr);
-    if (!poolInfo) return;
-
-    const { tokenAddress, version, wbnbIsToken0 } = poolInfo;
-    if (alertedTokens.has(tokenAddress) || batchCheckedTokens.has(tokenAddress)) {
-      removePoolFromWatch(poolAddr);
-      return;
-    }
-
-    const token = tokens.get(tokenAddress);
-    if (!token) return;
-
-    const logKey = `${log.transactionHash}:${log.index}`;
-    if (token.seenLogs.has(logKey)) return;
-    token.seenLogs.add(logKey);
-
-    let bnbIn = 0;
-    let tokensOut = 0;
-    let fallbackRecipient = null;
-
-    if (version === 'V2' && log.topics?.[0]?.toLowerCase() === PANCAKE_V2_SWAP_TOPIC) {
-      const parsed = PANCAKE_SWAP_IFACE.parseLog({
-        topics: log.topics,
-        data: log.data,
-      });
-      if (!parsed) return;
-
-      const amount0In = parsed.args.amount0In;
-      const amount1In = parsed.args.amount1In;
-      const amount0Out = parsed.args.amount0Out;
-      const amount1Out = parsed.args.amount1Out;
-      fallbackRecipient = String(parsed.args.to).toLowerCase();
-
-      if (wbnbIsToken0 && amount0In > 0n && amount1Out > 0n) {
-        bnbIn = Number(ethers.formatEther(amount0In));
-        tokensOut = Number(ethers.formatUnits(amount1Out, token.decimals || 18));
-      } else if (!wbnbIsToken0 && amount1In > 0n && amount0Out > 0n) {
-        bnbIn = Number(ethers.formatEther(amount1In));
-        tokensOut = Number(ethers.formatUnits(amount0Out, token.decimals || 18));
-      }
-    } else if (version === 'V3' && log.topics?.[0]?.toLowerCase() === PANCAKE_V3_SWAP_TOPIC) {
-      const parsed = PANCAKE_SWAP_IFACE.parseLog({
-        topics: log.topics,
-        data: log.data,
-      });
-      if (!parsed) return;
-
-      const amount0 = parsed.args.amount0;
-      const amount1 = parsed.args.amount1;
-      fallbackRecipient = String(parsed.args.recipient).toLowerCase();
-
-      if (wbnbIsToken0 && amount0 > 0n && amount1 < 0n) {
-        bnbIn = Number(ethers.formatEther(amount0));
-        tokensOut = Number(ethers.formatUnits(-amount1, token.decimals || 18));
-      } else if (!wbnbIsToken0 && amount1 > 0n && amount0 < 0n) {
-        bnbIn = Number(ethers.formatEther(amount1));
-        tokensOut = Number(ethers.formatUnits(-amount0, token.decimals || 18));
-      }
-    }
-
-    if (bnbIn <= 0) return;
-
-    if (tokensOut > 0) {
-      token.priceInBnb = bnbIn / tokensOut;
-    }
-
-    const now = Date.now();
-    token.recentBuys.push({
-      buyer: fallbackRecipient,
-      bnbAmount: bnbIn,
-      timestamp: now,
-      txHash: log.transactionHash,
-      needsSenderLookup: true,
-    });
-    token.recentBuys = token.recentBuys.filter((b) => now - b.timestamp <= MOMENTUM_WINDOW_MS);
-
-    if (token.recentBuys.length >= PREFILTER_MIN_BUY_TXS) {
-      evaluateTokenCandidate(token);
-    }
-  } catch (err) {
-    console.error('⚠️ Error in handlePancakeSwapLog:', err.message);
-  }
-}
-
-// ==========================================
-// 9. JsonRpcProvider Polling (3s Interval) & Auto-Recovery
-// ==========================================
-async function onNewBlock(blockNumber) {
-  if (isSleeping || batchDeadlineReached || isFinalizingBatch || isPollingBlocks) return;
-  if (!provider) return;
-
-  isPollingBlocks = true;
-  try {
-    if (lastPolledBlock === 0 || blockNumber - lastPolledBlock > 10) {
-      lastPolledBlock = blockNumber - 1;
-    }
-
-    const fromBlock = lastPolledBlock + 1;
-    const toBlock = blockNumber;
-    if (fromBlock > toBlock) return;
-
-    const [fourMemeLogs, factoryLogs] = await Promise.all([
-      provider.getLogs({
-        fromBlock,
-        toBlock,
-        address: FOUR_MEME_MANAGER,
-        topics: [[TOKEN_CREATE_TOPIC, TOKEN_PURCHASE_TOPIC, LIQUIDITY_ADDED_TOPIC]],
-      }),
-      provider.getLogs({
-        fromBlock,
-        toBlock,
-        address: [PANCAKE_V2_FACTORY, PANCAKE_V3_FACTORY],
-        topics: [[PAIR_CREATED_TOPIC, POOL_CREATED_TOPIC]],
-      }),
-    ]);
-
-    for (const log of fourMemeLogs) {
-      handleFourMemeLog(log);
-      if (isSleeping || batchDeadlineReached) break;
-    }
-
-    if (!isSleeping && !batchDeadlineReached) {
-      for (const log of factoryLogs) {
-        handlePancakeFactoryLog(log);
-        if (isSleeping || batchDeadlineReached) break;
-      }
-    }
-
-    if (!isSleeping && !batchDeadlineReached && activePools.size > 0) {
-      const poolList = [...activePools];
-      for (let i = 0; i < poolList.length; i += 30) {
-        const chunk = poolList.slice(i, i + 30);
-        const swapLogs = await provider.getLogs({
-          fromBlock,
-          toBlock,
-          address: chunk,
-          topics: [[PANCAKE_V2_SWAP_TOPIC, PANCAKE_V3_SWAP_TOPIC]],
-        });
-
-        for (const log of swapLogs) {
-          handlePancakeSwapLog(log);
-          if (isSleeping || batchDeadlineReached) break;
-        }
-        if (isSleeping || batchDeadlineReached) break;
-      }
-    }
-
-    lastPolledBlock = toBlock;
-    consecutiveRpcErrors = 0;
-  } catch (err) {
-    consecutiveRpcErrors++;
-    console.error(`⚠️ Error polling BSC block ${blockNumber}:`, err.message);
-    if (consecutiveRpcErrors >= 5) {
-      console.warn('🔄 Multiple consecutive RPC polling errors detected. Re-initializing provider...');
-      consecutiveRpcErrors = 0;
-      scheduleReconnect();
-    }
-  } finally {
-    isPollingBlocks = false;
-  }
-}
-
-function cleanupProvider() {
-  try {
-    detachBlockListener();
-    if (provider) {
-      try {
-        provider.removeAllListeners();
-        provider.destroy();
-      } catch (_) {}
-      provider = null;
-    }
-  } catch (err) {
-    console.error('⚠️ Error cleaning up BSC provider:', err.message);
-  }
-}
-
-function scheduleReconnect() {
-  try {
-    if (reconnectTimer) return;
-    cleanupProvider();
-    console.log(`🔄 Reconnecting to BSC Ankr HTTPS RPC in ${RECONNECT_DELAY_MS / 1000}s...`);
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      connectBscRpc();
-    }, RECONNECT_DELAY_MS);
-  } catch (err) {
-    console.error('⚠️ Error in scheduleReconnect:', err.message);
-  }
-}
-
-async function connectBscRpc() {
-  try {
-    cleanupProvider();
-    console.log('🔌 Connecting to BSC via Ankr HTTPS RPC...');
-
-    provider = new ethers.JsonRpcProvider(BSC_RPC_URL, 56, { staticNetwork: true });
-    provider.pollingInterval = RPC_POLLING_INTERVAL_MS;
-
-    provider.on('error', (err) => {
-      console.error('❌ Ethers JsonRpcProvider error:', err.message);
-    });
-
-    const currentBlock = await provider.getBlockNumber();
-    console.log(
-      `🟢 Connected to BSC Ankr HTTPS RPC (Block: ${currentBlock} | Polling: ${provider.pollingInterval}ms)`
-    );
-
-    if (!isSleeping && !batchDeadlineReached && !isFinalizingBatch) {
-      attachBlockListener();
-    }
-  } catch (err) {
-    console.error('❌ Failed to connect to BSC Ankr HTTPS RPC:', err.message);
-    scheduleReconnect();
-  }
-}
-
-// ==========================================
-// 10. Memory Cleanup & Pool Pruning
+// 8. Memory Cleanup
 // ==========================================
 function startMemoryCleanup() {
   setInterval(() => {
     try {
-      if (isSleeping) {
-        activePools.clear();
-        return;
-      }
-
       const now = Date.now();
-      for (const [poolAddr, info] of poolToToken.entries()) {
-        const token = tokens.get(info.tokenAddress);
-        if (
-          !token ||
-          alertedTokens.has(info.tokenAddress) ||
-          batchCheckedTokens.has(info.tokenAddress) ||
-          (now - token.createdAt) / 60000 >= MAX_TOKEN_AGE_MINUTES
-        ) {
-          removePoolFromWatch(poolAddr);
-          poolToToken.delete(poolAddr);
-        }
-      }
-    } catch (err) {
-      console.error('⚠️ Error pruning expired pools:', err.message);
-    }
-  }, POOL_PRUNE_INTERVAL_MS);
+      let clearedRejects = 0;
 
-  setInterval(() => {
-    try {
-      const now = Date.now();
-      let deletedCount = 0;
-
-      for (const [addrLower, token] of tokens.entries()) {
-        if (now - token.createdAt > MAX_TOKEN_RETENTION_MS) {
-          if (token.poolAddress) {
-            removePoolFromWatch(token.poolAddress);
-            poolToToken.delete(token.poolAddress);
-          }
-          tokens.delete(addrLower);
-          deletedCount++;
+      for (const [addr, rejectedAt] of rejectedTokensCache.entries()) {
+        if (now - rejectedAt > REJECT_COOLDOWN_MS) {
+          rejectedTokensCache.delete(addr);
+          clearedRejects++;
         }
       }
 
       const statusLabel = isSleeping
-        ? `Sleeping (${sleepReason}, ${getSleepRemainingMinutes()}m left)`
-        : `Batch Hunting (Checked: ${batchCheckedTokens.size}/${MAX_BATCH_CHECKS}, Qualified: ${batchQualifiedCandidates.length}, ${getBatchRemainingMinutes()}m left)`;
+        ? `Sleeping (${getSleepRemainingMinutes()}m left)`
+        : 'Scanning Active';
 
       console.log(
-        `🧹 Memory cleanup [${statusLabel}]: Removed ${deletedCount} expired | Discovered: ${tokens.size} | Active Pools: ${activePools.size} | Multiplier Tracked: ${trackedTokens.size} | Alerts Sent: ${alertedTokens.size}`
+        `🧹 Memory cleanup [${statusLabel}]: Cleared ${clearedRejects} rejected cache | Multiplier Tracked: ${trackedTokens.size} | Alerts Sent: ${alertedTokens.size}`
       );
     } catch (err) {
       console.error('⚠️ Error in memory cleanup:', err.message);
@@ -1343,7 +695,7 @@ function startMemoryCleanup() {
 }
 
 // ==========================================
-// 11. Process Protection & Keep-Alive HTTP Server (Render)
+// 9. Process Protection & Keep-Alive HTTP Server (Render)
 // ==========================================
 process.on('uncaughtException', (err) => {
   console.error('🛡️ Uncaught Exception caught:', err.message);
@@ -1360,16 +712,9 @@ try {
       JSON.stringify({
         status: 'ok',
         chain: 'BSC',
-        rpcMode: 'HTTPS Polling (3000ms)',
+        source: 'GeckoTerminal + GoPlus',
         isSleeping,
-        sleepReason,
         sleepRemainingMinutes: getSleepRemainingMinutes(),
-        batchChecksUsed: batchCheckedTokens.size,
-        maxBatchChecks: MAX_BATCH_CHECKS,
-        batchQualifiedCount: batchQualifiedCandidates.length,
-        batchRemainingMinutes: getBatchRemainingMinutes(),
-        discoveredTokens: tokens.size,
-        activePools: activePools.size,
         trackedMultipliers: trackedTokens.size,
         alertedCount: alertedTokens.size,
         uptimeSeconds: Math.floor(process.uptime()),
@@ -1385,16 +730,13 @@ try {
 }
 
 // ==========================================
-// 12. Start Bot
+// 10. Start Bot
 // ==========================================
-async function startBot() {
+function startBot() {
   try {
-    console.log('🚀 Starting BSC Four.meme & PancakeSwap Sniper Bot (HTTPS RPC | Top 1 of 6 | 10m sleep)...');
-    await getBnbPriceUsd();
+    console.log('🚀 Starting BSC GeckoTerminal + GoPlus Volume Sniper Bot (10m sleep after alert)...');
     startMemoryCleanup();
-    startMultiplierTracker();
-    startNewSearchCycle();
-    await connectBscRpc();
+    startSchedulers();
   } catch (err) {
     console.error('❌ Startup error:', err.message);
   }
