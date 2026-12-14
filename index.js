@@ -31,7 +31,7 @@ const MIN_M5_VOLUME_USD = 1000;                   // 5m volume > $1,000
 const MIN_M5_BUYS = 5;                            // 5m buys >= 5
 
 // GoPlus Security Thresholds
-const MAX_TAX_PERCENT = 5;                        // Buy & Sell tax <= 5%
+const MAX_TAX_PERCENT = 5;                        // Buy & Sell tax <= 5% (when available)
 const MAX_TOP10_PERCENT = 25;                     // Top 10 holders < 25% (when available)
 const REJECT_COOLDOWN_MS = 5 * 60 * 1000;         // Avoid re-checking rejected coins for 5m
 
@@ -200,11 +200,18 @@ async function analyzeTokenWithGoPlus(candidate) {
       timeout: 8000,
     });
 
-    if (res?.data?.code !== 1 || !res?.data?.result?.[addrLower]) {
-      return { passed: false, reason: 'GoPlus data unavailable yet' };
-    }
+    const sec = res?.data?.code === 1 ? res?.data?.result?.[addrLower] : null;
 
-    const sec = res.data.result[addrLower];
+    // If token is brand new and not yet indexed by GoPlus, allow it to pass (is_honeypot is undefined)
+    if (!sec) {
+      return {
+        passed: true,
+        honeypotStatus: 'Pending ⏳ (Too New)',
+        buyTaxPercent: null,
+        sellTaxPercent: null,
+        top10Percent: null,
+      };
+    }
 
     if ((!candidate.name || candidate.name === 'Unknown Token') && sec.token_name) {
       candidate.name = sec.token_name;
@@ -216,31 +223,45 @@ async function analyzeTokenWithGoPlus(candidate) {
       candidate.totalSupply = Number(sec.total_supply);
     }
 
-    // 1. Strict Honeypot check
-    if (sec.is_honeypot !== '0') {
-      return { passed: false, reason: `Honeypot detected (is_honeypot=${sec.is_honeypot})` };
+    // 1. Honeypot check: Reject ONLY if confirmed is_honeypot === "1"
+    if (sec.is_honeypot === '1') {
+      return { passed: false, reason: 'Confirmed honeypot (is_honeypot=1)' };
     }
 
-    // 2. Strict Buy & Sell tax check (<= 5%)
-    if (sec.buy_tax === undefined || sec.buy_tax === '' || sec.sell_tax === undefined || sec.sell_tax === '') {
-      return { passed: false, reason: 'Buy/Sell tax not verified by GoPlus' };
+    const honeypotStatus =
+      sec.is_honeypot === '0' ? 'Safe ✅ (Not Honeypot)' : 'Pending ⏳ (Too New)';
+
+    // 2. Buy & Sell tax check (<= 5%) — applied only if values are available
+    let buyTaxPercent = null;
+    let sellTaxPercent = null;
+
+    if (sec.buy_tax !== undefined && sec.buy_tax !== null && sec.buy_tax !== '') {
+      const parsedBuyTax = Number(sec.buy_tax) * 100;
+      if (Number.isFinite(parsedBuyTax)) {
+        if (parsedBuyTax > MAX_TAX_PERCENT) {
+          return {
+            passed: false,
+            reason: `High buy tax (${parsedBuyTax.toFixed(1)}% > ${MAX_TAX_PERCENT}%)`,
+          };
+        }
+        buyTaxPercent = parsedBuyTax;
+      }
     }
 
-    const buyTaxPercent = Number(sec.buy_tax) * 100;
-    const sellTaxPercent = Number(sec.sell_tax) * 100;
-    if (
-      !Number.isFinite(buyTaxPercent) ||
-      !Number.isFinite(sellTaxPercent) ||
-      buyTaxPercent > MAX_TAX_PERCENT ||
-      sellTaxPercent > MAX_TAX_PERCENT
-    ) {
-      return {
-        passed: false,
-        reason: `High tax (Buy: ${buyTaxPercent.toFixed(1)}%, Sell: ${sellTaxPercent.toFixed(1)}%)`,
-      };
+    if (sec.sell_tax !== undefined && sec.sell_tax !== null && sec.sell_tax !== '') {
+      const parsedSellTax = Number(sec.sell_tax) * 100;
+      if (Number.isFinite(parsedSellTax)) {
+        if (parsedSellTax > MAX_TAX_PERCENT) {
+          return {
+            passed: false,
+            reason: `High sell tax (${parsedSellTax.toFixed(1)}% > ${MAX_TAX_PERCENT}%)`,
+          };
+        }
+        sellTaxPercent = parsedSellTax;
+      }
     }
 
-    // 3. Optional Top 10 Holders check (< 25%) — evaluated only if holders list is available
+    // 3. Top 10 Holders check (< 25%) — applied only if holders list is available
     let top10Percent = null;
 
     if (Array.isArray(sec.holders) && sec.holders.length > 0) {
@@ -286,6 +307,7 @@ async function analyzeTokenWithGoPlus(candidate) {
 
     return {
       passed: true,
+      honeypotStatus,
       buyTaxPercent,
       sellTaxPercent,
       top10Percent,
@@ -337,10 +359,22 @@ async function sendTelegramAlert(candidate, security) {
     const tokenAddr = candidate.tokenAddress;
     const poolAddr = candidate.poolAddress;
 
+    const securityDisplay = security.honeypotStatus || 'Pending ⏳ (Too New)';
+
     const top10Display =
       security.top10Percent !== null && Number.isFinite(security.top10Percent)
         ? `${security.top10Percent.toFixed(2)}%`
         : 'N/A (Pending)';
+
+    const buyTaxDisplay =
+      security.buyTaxPercent !== null && Number.isFinite(security.buyTaxPercent)
+        ? `${security.buyTaxPercent.toFixed(1)}%`
+        : 'N/A';
+
+    const sellTaxDisplay =
+      security.sellTaxPercent !== null && Number.isFinite(security.sellTaxPercent)
+        ? `${security.sellTaxPercent.toFixed(1)}%`
+        : 'N/A';
 
     const message = [
       `🟡🚨 <b>NEW BNB VOLUME ALERT!</b> 🚨🟡`,
@@ -353,9 +387,9 @@ async function sendTelegramAlert(candidate, security) {
       `📊 <b>5m Txs:</b> <code>${candidate.buysM5} Buys / ${candidate.sellsM5} Sells</code>`,
       `⏱ <b>Pool Age:</b> <code>${candidate.ageMinutes.toFixed(1)} min</code>`,
       ``,
-      `🛡 <b>GoPlus Security:</b> <code>Safe ✅ (Not Honeypot)</code>`,
+      `🛡 <b>GoPlus Security:</b> <code>${securityDisplay}</code>`,
       `👥 <b>Top 10 Holders:</b> <code>${top10Display}</code>`,
-      `⚖️ <b>Taxes:</b> <code>Buy: ${security.buyTaxPercent.toFixed(1)}% | Sell: ${security.sellTaxPercent.toFixed(1)}%</code>`,
+      `⚖️ <b>Taxes:</b> <code>Buy: ${buyTaxDisplay} | Sell: ${sellTaxDisplay}</code>`,
       ``,
       `📋 <b>Contract Address (CA):</b>`,
       `<code>${tokenAddr}</code>`,
@@ -649,12 +683,10 @@ function startSchedulers() {
     scanNewBscPools();
   }, 2000);
 
-  // Poll GeckoTerminal new_pools every 60 seconds
   setInterval(() => {
     scanNewBscPools();
   }, DISCOVERY_INTERVAL_MS);
 
-  // Stagger Multiplier Tracker by 30s and poll every 60 seconds
   setTimeout(() => {
     checkAllMultipliers();
     setInterval(() => {
