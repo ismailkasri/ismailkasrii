@@ -26,6 +26,7 @@ const DEXSCREENER_USER_AGENT = 'Mozilla/5.0 (BSC-Scanner-Bot)';
 // Free APIs (BSC Network)
 const DEXSCREENER_BOOSTS_URL = 'https://api.dexscreener.com/token-boosts/latest/v1';
 const DEXSCREENER_PROFILES_URL = 'https://api.dexscreener.com/token-profiles/latest/v1';
+const DEXSCREENER_SEARCH_WBNB_URL = 'https://api.dexscreener.com/latest/dex/search?q=WBNB';
 const DEXSCREENER_TOKENS_URL = 'https://api.dexscreener.com/latest/dex/tokens';
 const GOPLUS_BSC_URL = 'https://api.gopluslabs.io/api/v1/token_security/56';
 
@@ -37,6 +38,7 @@ const ERC20_ABI = [
 ];
 
 // Special Addresses to Exclude
+const WBNB_ADDRESS = '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c';
 const FOUR_MEME_MANAGER = '0x5c952063c7fc8610ffdb798152d69f0b9550762b';
 const DEAD_ADDRESS = '0x000000000000000000000000000000000000dead';
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
@@ -50,10 +52,11 @@ const GOLDEN_MIN_H1_VOLUME_USD = 35000;           // > $35,000 volume in 1h
 const GOLDEN_MIN_LIQUIDITY_USD = 7000;            // >= $7,000 liquidity (PancakeSwap/DEX)
 const GOLDEN_MIN_FOURMEME_LIQ_USD = 4000;         // >= $4,000 liquidity (Four.meme)
 
-// GoPlus Security Thresholds
+// GoPlus & Dev Security Thresholds
 const MAX_TAX_PERCENT = 5;                        // Buy & Sell tax <= 5%
-const MAX_TOP10_PERCENT = 24;                     // Top 10 holders <= 24%
-const MAX_TOP1_PERCENT = 4;                       // Top 1 single holder <= 4%
+const MAX_TOP10_PERCENT = 27;                     // Top 10 holders <= 27%
+const MAX_TOP1_PERCENT = 5;                       // Top 1 single holder <= 5%
+const MAX_DEV_HOLDING_PERCENT = 5;                // Dev holding <= 5%
 
 // DexScreener Anti-429 Guard
 const DEX_MIN_CALL_SPACING_MS = 2000;
@@ -244,7 +247,7 @@ async function connectChainstackWss() {
 }
 
 // ==========================================
-// 4. DexScreener Single-Batch Discovery & Anti-429 Guard
+// 4. DexScreener Discovery (Boosts + Profiles + Organic WBNB Search) & Single-Batch Fetch
 // ==========================================
 function dexScreenerGet(url) {
   const run = async () => {
@@ -293,34 +296,44 @@ function dexScreenerGet(url) {
   return next;
 }
 
-async function fetchLatestBscCandidateAddresses() {
-  const addressMap = new Map(); // tokenLower -> displayAddress
-  try {
-    const boostsData = await dexScreenerGet(DEXSCREENER_BOOSTS_URL);
-    const profilesData = await dexScreenerGet(DEXSCREENER_PROFILES_URL);
+function mergeBscPairsIntoMap(pairs, targetMap) {
+  if (!Array.isArray(pairs)) return;
 
-    const now = Date.now();
-    const collectBsc = (list) => {
-      if (!Array.isArray(list)) return;
-      for (const item of list) {
-        if (String(item?.chainId || '').toLowerCase() !== 'bsc' || !item?.tokenAddress) continue;
-        const displayAddr = String(item.tokenAddress).trim();
-        const lowerAddr = displayAddr.toLowerCase();
-        if (alertedTokens.has(lowerAddr)) continue;
-        const rejectedAt = rejectedTokensCache.get(lowerAddr);
-        if (rejectedAt && now - rejectedAt < REJECT_COOLDOWN_MS) continue;
-        if (!addressMap.has(lowerAddr)) {
-          addressMap.set(lowerAddr, displayAddr);
-        }
-      }
-    };
+  for (const pair of pairs) {
+    if (String(pair?.chainId || '').toLowerCase() !== 'bsc') continue;
+    const displayAddress = pair?.baseToken?.address;
+    if (!displayAddress) continue;
 
-    collectBsc(boostsData);
-    collectBsc(profilesData);
-  } catch (err) {
-    console.error('⚠️ Error in fetchLatestBscCandidateAddresses:', err.message);
+    const tokenLower = displayAddress.toLowerCase();
+    if (tokenLower === WBNB_ADDRESS) continue;
+
+    const liquidityUsd = Number(pair?.liquidity?.usd) || 0;
+    const volumeH1 = Number(pair?.volume?.h1) || 0;
+    const existing = targetMap.get(tokenLower);
+
+    if (
+      !existing ||
+      liquidityUsd > existing.liquidityUsd ||
+      (liquidityUsd === existing.liquidityUsd && volumeH1 > existing.volumeH1)
+    ) {
+      targetMap.set(tokenLower, {
+        tokenLower,
+        displayAddress,
+        pairAddress: String(pair.pairAddress || '').toLowerCase(),
+        dexId: String(pair.dexId || '').toLowerCase(),
+        pairUrl: String(pair.url || '').toLowerCase(),
+        name: pair?.baseToken?.name || 'Unknown Token',
+        symbol: pair?.baseToken?.symbol || 'UNKNOWN',
+        priceUsd: Number(pair.priceUsd) || 0,
+        marketCapUsd: Number(pair.marketCap) || Number(pair.fdv) || 0,
+        liquidityUsd,
+        volumeH1,
+        buysH1: Number(pair?.txns?.h1?.buys) || 0,
+        sellsH1: Number(pair?.txns?.h1?.sells) || 0,
+        pairCreatedAt: Number(pair.pairCreatedAt) || 0,
+      });
+    }
   }
-  return [...addressMap.values()].slice(0, DEXSCREENER_MAX_BATCH);
 }
 
 // Single HTTP request for up to 30 BSC addresses (NO loop)
@@ -336,46 +349,73 @@ async function fetchBscPairsBatch(addresses) {
     if (batch.length === 0) return bestPairsByToken;
 
     const data = await dexScreenerGet(`${DEXSCREENER_TOKENS_URL}/${batch.join(',')}`);
-    const pairs = data?.pairs;
-    if (!Array.isArray(pairs)) return bestPairsByToken;
-
-    for (const pair of pairs) {
-      if (String(pair?.chainId || '').toLowerCase() !== 'bsc') continue;
-      const displayAddress = pair?.baseToken?.address;
-      if (!displayAddress) continue;
-
-      const tokenLower = displayAddress.toLowerCase();
-      const liquidityUsd = Number(pair?.liquidity?.usd) || 0;
-      const volumeH1 = Number(pair?.volume?.h1) || 0;
-      const existing = bestPairsByToken.get(tokenLower);
-
-      if (
-        !existing ||
-        liquidityUsd > existing.liquidityUsd ||
-        (liquidityUsd === existing.liquidityUsd && volumeH1 > existing.volumeH1)
-      ) {
-        bestPairsByToken.set(tokenLower, {
-          tokenLower,
-          displayAddress,
-          pairAddress: String(pair.pairAddress || '').toLowerCase(),
-          dexId: String(pair.dexId || '').toLowerCase(),
-          pairUrl: String(pair.url || '').toLowerCase(),
-          name: pair?.baseToken?.name || 'Unknown Token',
-          symbol: pair?.baseToken?.symbol || 'UNKNOWN',
-          priceUsd: Number(pair.priceUsd) || 0,
-          marketCapUsd: Number(pair.marketCap) || Number(pair.fdv) || 0,
-          liquidityUsd,
-          volumeH1,
-          buysH1: Number(pair?.txns?.h1?.buys) || 0,
-          sellsH1: Number(pair?.txns?.h1?.sells) || 0,
-          pairCreatedAt: Number(pair.pairCreatedAt) || 0,
-        });
-      }
-    }
+    mergeBscPairsIntoMap(data?.pairs, bestPairsByToken);
   } catch (err) {
     console.error('⚠️ Error in fetchBscPairsBatch:', err.message);
   }
   return bestPairsByToken;
+}
+
+async function discoverAndBatchBscPairs() {
+  const allPairsMap = new Map();
+
+  try {
+    const boostsData = await dexScreenerGet(DEXSCREENER_BOOSTS_URL);
+    const profilesData = await dexScreenerGet(DEXSCREENER_PROFILES_URL);
+    const organicSearchData = await dexScreenerGet(DEXSCREENER_SEARCH_WBNB_URL);
+
+    const now = Date.now();
+    const isEligibleForBatch = (lowerAddr) => {
+      if (!lowerAddr || lowerAddr === WBNB_ADDRESS || alertedTokens.has(lowerAddr)) return false;
+      const rejectedAt = rejectedTokensCache.get(lowerAddr);
+      if (rejectedAt && now - rejectedAt < REJECT_COOLDOWN_MS) return false;
+      return true;
+    };
+
+    const priorityMap = new Map(); // tokenLower -> displayAddress (from Boosts & Profiles)
+    const collectFromList = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        if (String(item?.chainId || '').toLowerCase() !== 'bsc' || !item?.tokenAddress) continue;
+        const displayAddr = String(item.tokenAddress).trim();
+        const lowerAddr = displayAddr.toLowerCase();
+        if (isEligibleForBatch(lowerAddr) && !priorityMap.has(lowerAddr)) {
+          priorityMap.set(lowerAddr, displayAddr);
+        }
+      }
+    };
+
+    collectFromList(boostsData);
+    collectFromList(profilesData);
+
+    // Extract organic BSC pairs from search?q=WBNB and merge directly
+    const organicPairs = Array.isArray(organicSearchData?.pairs) ? organicSearchData.pairs : [];
+    mergeBscPairsIntoMap(organicPairs, allPairsMap);
+
+    const combinedBatchAddresses = [...priorityMap.values()];
+    for (const pair of organicPairs) {
+      if (String(pair?.chainId || '').toLowerCase() !== 'bsc') continue;
+      const displayAddr = pair?.baseToken?.address;
+      if (!displayAddr) continue;
+      const lowerAddr = displayAddr.toLowerCase();
+      if (isEligibleForBatch(lowerAddr) && !priorityMap.has(lowerAddr)) {
+        priorityMap.set(lowerAddr, displayAddr);
+        combinedBatchAddresses.push(displayAddr);
+      }
+    }
+
+    // Fetch up to 30 unique addresses in 1 single HTTP request and merge freshest data
+    if (combinedBatchAddresses.length > 0) {
+      const batchPairs = await fetchBscPairsBatch(combinedBatchAddresses);
+      for (const [tokenLower, pairObj] of batchPairs.entries()) {
+        allPairsMap.set(tokenLower, pairObj);
+      }
+    }
+  } catch (err) {
+    console.error('⚠️ Error in discoverAndBatchBscPairs:', err.message);
+  }
+
+  return allPairsMap;
 }
 
 // ==========================================
@@ -489,7 +529,7 @@ async function analyzeTokenWithGoPlus(candidate) {
         if (top10Percent > MAX_TOP10_PERCENT) {
           return {
             passed: false,
-            reason: `Top 10 holders too concentrated (${top10Percent.toFixed(2)}% > ${MAX_TOP10_PERCENT}%)`,
+            reason: `Top 10 holders exceed limit (${top10Percent.toFixed(2)}% > ${MAX_TOP10_PERCENT}%)`,
           };
         }
 
@@ -527,7 +567,7 @@ async function analyzeTokenWithGoPlus(candidate) {
 }
 
 // ==========================================
-// 6. Chainstack Deep On-Chain Analysis (Dev Balance & Live Activity)
+// 6. Chainstack Deep On-Chain Analysis (Dev <= 5% & Live Activity)
 // ==========================================
 async function analyzeOnChainWithChainstack(candidate, creatorAddress) {
   const result = {
@@ -587,10 +627,18 @@ async function analyzeOnChainWithChainstack(candidate, creatorAddress) {
       const devHoldingPct = totalSupply > 0 ? (devBalance / totalSupply) * 100 : 0;
       result.devHoldingPct = devHoldingPct;
 
+      if (devHoldingPct > MAX_DEV_HOLDING_PERCENT) {
+        return {
+          ...result,
+          passed: false,
+          reason: `Dev holds too much (${devHoldingPct.toFixed(2)}% > ${MAX_DEV_HOLDING_PERCENT}%)`,
+        };
+      }
+
       if (devHoldingPct < 0.05) {
         result.devStatus = 'Sold ✅';
       } else {
-        result.devStatus = `Holding ${devHoldingPct.toFixed(2)}% ⚠️`;
+        result.devStatus = `Holding ${devHoldingPct.toFixed(2)}% (<=${MAX_DEV_HOLDING_PERCENT}% ✅)`;
       }
     } else {
       result.devStatus = 'Renounced / N/A';
@@ -802,17 +850,14 @@ async function checkAllMultipliers() {
 }
 
 // ==========================================
-// 9. Hybrid Golden Filter Scanner (Every 70s)
+// 9. Hybrid Golden Filter Scanner (Every 70s: Boosts + Profiles + Organic Search)
 // ==========================================
 async function scanBscGoldenFilter() {
   if (isSleeping || isScanningDexScreener) return;
   isScanningDexScreener = true;
 
   try {
-    const candidateAddresses = await fetchLatestBscCandidateAddresses();
-    if (candidateAddresses.length === 0) return;
-
-    const pairsMap = await fetchBscPairsBatch(candidateAddresses);
+    const pairsMap = await discoverAndBatchBscPairs();
     if (pairsMap.size === 0) return;
 
     const now = Date.now();
@@ -847,7 +892,7 @@ async function scanBscGoldenFilter() {
     }
 
     if (goldenCandidates.length === 0) {
-      console.log(`🔎 Scanned ${pairsMap.size} BSC pairs on DexScreener: 0 matched Golden Filter (14-28m).`);
+      console.log(`🔎 Scanned ${pairsMap.size} BSC pairs (boosted + organic): 0 matched Golden Filter (14-28m).`);
       return;
     }
 
@@ -859,7 +904,7 @@ async function scanBscGoldenFilter() {
     for (const candidate of goldenCandidates) {
       if (isSleeping) break;
 
-      // 1. GoPlus Security Check
+      // 1. GoPlus Security Check (Top 10 <= 27%, Top 1 <= 5%)
       const security = await analyzeTokenWithGoPlus(candidate);
       if (!security.passed) {
         console.log(
@@ -870,7 +915,7 @@ async function scanBscGoldenFilter() {
         continue;
       }
 
-      // 2. Chainstack Deep On-Chain Verification (Dev balanceOf + Live Block Activity)
+      // 2. Chainstack Deep On-Chain Verification (Dev <= 5% + Live Block Activity)
       const onChain = await analyzeOnChainWithChainstack(candidate, security.creatorAddress);
       if (!onChain.passed) {
         console.log(
@@ -976,8 +1021,8 @@ try {
       JSON.stringify({
         status: 'ok',
         chain: 'BSC',
-        mode: 'Hybrid (DexScreener + GoPlus + Chainstack WSS)',
-        strategy: 'Golden Filter (14m-28m | >=150 buys | >$35K vol | >=$7K liq)',
+        mode: 'Hybrid (DexScreener Boosted+Organic + GoPlus + Chainstack WSS)',
+        strategy: 'Golden Filter (14m-28m | >=150 buys | >$35K vol | >=$7K liq | Top10 <=27% | Dev <=5%)',
         pollingIntervalSeconds: DISCOVERY_INTERVAL_MS / 1000,
         chainstackConnected: isProviderReady,
         isSleeping,
@@ -1001,7 +1046,7 @@ try {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting BSC Hybrid Alpha Bot (70s polling | 14-28m | >=150 buys | >$35K vol | >=$7K liq | 10m sleep)...');
+    console.log('🚀 Starting BSC Hybrid Alpha Bot (70s polling | Boosted+Organic | Top10 <=27% | Dev <=5% | 10m sleep)...');
     startMemoryCleanup();
     await connectChainstackWss();
     startSchedulers();
