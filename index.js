@@ -1,4 +1,8 @@
-require('dotenv').config();
+try {
+  require('dotenv').config();
+} catch (_) {}
+
+const { ethers } = require('ethers');
 const axios = require('axios');
 const http = require('http');
 
@@ -7,9 +11,12 @@ const http = require('http');
 // ==========================================
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
+const BSC_WSS_URL = process.env.BSC_WSS_URL;
 
-if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
-  console.error('❌ Error: Missing required environment variables: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID');
+if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || !BSC_WSS_URL) {
+  console.error(
+    '❌ Error: Missing required environment variables: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, BSC_WSS_URL'
+  );
   process.exit(1);
 }
 
@@ -22,13 +29,20 @@ const DEXSCREENER_PROFILES_URL = 'https://api.dexscreener.com/token-profiles/lat
 const DEXSCREENER_TOKENS_URL = 'https://api.dexscreener.com/latest/dex/tokens';
 const GOPLUS_BSC_URL = 'https://api.gopluslabs.io/api/v1/token_security/56';
 
-// Special Addresses to Exclude from Whale Concentration Checks
+// Minimal ERC20 ABI for Chainstack On-Chain Dev Balance Check
+const ERC20_ABI = [
+  'function balanceOf(address owner) view returns (uint256)',
+  'function totalSupply() view returns (uint256)',
+  'function decimals() view returns (uint8)',
+];
+
+// Special Addresses to Exclude
 const FOUR_MEME_MANAGER = '0x5c952063c7fc8610ffdb798152d69f0b9550762b';
 const DEAD_ADDRESS = '0x000000000000000000000000000000000000dead';
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 // Golden Filter Thresholds (BSC 14m - 28m)
-const DISCOVERY_INTERVAL_MS = 45 * 1000;          // Scan every 45s
+const DISCOVERY_INTERVAL_MS = 45 * 1000;          // Scan DexScreener every 45s
 const GOLDEN_MIN_AGE_MINUTES = 14;                // Min age: 14 minutes
 const GOLDEN_MAX_AGE_MINUTES = 28;                // Max age: 28 minutes
 const GOLDEN_MIN_H1_BUYS = 250;                   // >= 250 buys in 1h
@@ -41,11 +55,13 @@ const MAX_TAX_PERCENT = 5;                        // Buy & Sell tax <= 5%
 const MAX_TOP10_PERCENT = 24;                     // Top 10 holders <= 24%
 const MAX_TOP1_PERCENT = 4;                       // Top 1 single holder <= 4%
 
-// Sleep & Cache Settings
+// Sleep, Reconnect & Cache Settings
 const HARD_PAUSE_DURATION_MS = 10 * 60 * 1000;    // 10-minute sleep after alert
 const REJECT_COOLDOWN_MS = 15 * 60 * 1000;        // Avoid re-checking failed coins for 15m
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+const RECONNECT_DELAY_MS = 5000;
 const DEX_429_COOLDOWN_MS = 60 * 1000;
+const LIVE_ACTIVITY_LOOKBACK_BLOCKS = 20;         // ~60s lookback on BSC (3s/block)
 
 // Multiplier Tracker Settings (45s via DexScreener)
 const MULTIPLIER_LEVELS = [1.5, 2, 3, 5, 8, 10, 15, 20, 50];
@@ -65,6 +81,13 @@ let sleepTimer = null;
 let isScanningDexScreener = false;
 let isCheckingMultipliers = false;
 let dexRateLimitUntil = 0;
+
+// Chainstack WebSocket Provider State
+let provider = null;
+let isProviderReady = false;
+let providerGeneration = 0;
+let reconnectTimer = null;
+let pingInterval = null;
 
 // ==========================================
 // 2. Helper Functions
@@ -128,7 +151,93 @@ function formatElapsedTime(alertTime) {
 }
 
 // ==========================================
-// 3. DexScreener HTTP Helper (User-Agent + 429 Protection)
+// 3. Chainstack BSC WebSocket Provider & Auto-Reconnect
+// ==========================================
+function cleanupProvider() {
+  try {
+    isProviderReady = false;
+    if (pingInterval) {
+      clearInterval(pingInterval);
+      pingInterval = null;
+    }
+    if (provider) {
+      try {
+        provider.removeAllListeners();
+        provider.destroy();
+      } catch (_) {}
+      provider = null;
+    }
+  } catch (err) {
+    console.error('⚠️ Error cleaning up Chainstack provider:', err.message);
+  }
+}
+
+function scheduleReconnect(generation) {
+  try {
+    if (generation !== providerGeneration) return;
+    if (reconnectTimer) return;
+
+    cleanupProvider();
+    console.log(`🔄 Reconnecting to BSC Chainstack WebSocket in ${RECONNECT_DELAY_MS / 1000}s...`);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectChainstackWss();
+    }, RECONNECT_DELAY_MS);
+  } catch (err) {
+    console.error('⚠️ Error in scheduleReconnect:', err.message);
+  }
+}
+
+async function connectChainstackWss() {
+  const currentGen = ++providerGeneration;
+
+  try {
+    cleanupProvider();
+    console.log('🔌 Connecting to BSC Chainstack WebSocket...');
+
+    provider = new ethers.WebSocketProvider(BSC_WSS_URL, 56, { staticNetwork: true });
+
+    const rawWs = provider.websocket;
+    if (rawWs && typeof rawWs.on === 'function') {
+      rawWs.on('error', (err) => {
+        console.error('❌ Chainstack BSC WebSocket error:', err.message);
+        scheduleReconnect(currentGen);
+      });
+      rawWs.on('close', (code) => {
+        console.warn(`🔴 Chainstack BSC WebSocket closed (Code: ${code})`);
+        scheduleReconnect(currentGen);
+      });
+    }
+
+    provider.on('error', (err) => {
+      console.error('❌ Ethers WebSocketProvider error:', err.message);
+      scheduleReconnect(currentGen);
+    });
+
+    await provider.ready;
+    if (currentGen !== providerGeneration) return;
+
+    const latestBlock = await provider.getBlockNumber();
+    isProviderReady = true;
+    console.log(`🟢 Connected to BSC Chainstack WebSocket (Block: #${latestBlock})`);
+
+    pingInterval = setInterval(() => {
+      try {
+        if (provider?.websocket && provider.websocket.readyState === 1) {
+          if (typeof provider.websocket.ping === 'function') {
+            provider.websocket.ping();
+          }
+        }
+      } catch (_) {}
+    }, 30000);
+  } catch (err) {
+    console.error('❌ Failed to connect to BSC Chainstack WebSocket:', err.message);
+    scheduleReconnect(currentGen);
+  }
+}
+
+// ==========================================
+// 4. DexScreener HTTP Helper (User-Agent + 429 Protection)
 // ==========================================
 async function dexScreenerGet(url) {
   try {
@@ -242,7 +351,7 @@ async function fetchBscPairsBatch(addresses) {
 }
 
 // ==========================================
-// 4. GoPlus Security API Analysis (BSC Chain 56)
+// 5. GoPlus Security API Analysis (BSC Chain 56)
 // ==========================================
 async function analyzeTokenWithGoPlus(candidate) {
   try {
@@ -260,12 +369,9 @@ async function analyzeTokenWithGoPlus(candidate) {
       return { passed: false, reason: 'GoPlus security data unavailable' };
     }
 
-    // 1. Immediate reject if honeypot === "1"
     if (sec.is_honeypot === '1') {
       return { passed: false, reason: 'Confirmed honeypot (is_honeypot=1)' };
     }
-
-    // 2. Malicious owner / minting / trading pause checks
     if (sec.is_mintable === '1') {
       return { passed: false, reason: 'Mintable token detected (is_mintable=1)' };
     }
@@ -282,7 +388,6 @@ async function analyzeTokenWithGoPlus(candidate) {
       return { passed: false, reason: 'Cannot sell all tokens (cannot_sell_all=1)' };
     }
 
-    // 3. Buy & Sell Tax checks (<= 5% when available)
     let buyTaxPercent = null;
     let sellTaxPercent = null;
 
@@ -312,7 +417,6 @@ async function analyzeTokenWithGoPlus(candidate) {
       }
     }
 
-    // 4. Whale Concentration Check (Top 10 <= 24%, Top 1 <= 4% when holders list is available)
     let top10Percent = null;
     let top1Percent = null;
 
@@ -370,6 +474,13 @@ async function analyzeTokenWithGoPlus(candidate) {
       }
     }
 
+    const creatorAddress =
+      sec.creator_address && ethers.isAddress(sec.creator_address)
+        ? sec.creator_address
+        : sec.owner_address && ethers.isAddress(sec.owner_address)
+        ? sec.owner_address
+        : null;
+
     const honeypotStatus =
       sec.is_honeypot === '0' ? 'Safe ✅ (Not Honeypot)' : 'Pending ⏳ (Unverified)';
 
@@ -380,6 +491,7 @@ async function analyzeTokenWithGoPlus(candidate) {
       sellTaxPercent,
       top10Percent,
       top1Percent,
+      creatorAddress,
     };
   } catch (err) {
     return { passed: false, reason: `GoPlus request failed: ${err.message}` };
@@ -387,7 +499,92 @@ async function analyzeTokenWithGoPlus(candidate) {
 }
 
 // ==========================================
-// 5. Hard Sleep Control (10 Minutes After Alert)
+// 6. Chainstack Deep On-Chain Analysis (Dev Balance & Live Activity)
+// ==========================================
+async function analyzeOnChainWithChainstack(candidate, creatorAddress) {
+  const result = {
+    passed: true,
+    devStatus: 'Unknown (N/A)',
+    devHoldingPct: null,
+    latestBlock: 0,
+    recentTxCount: 0,
+    liveActivityLabel: 'Verified ✅',
+  };
+
+  try {
+    if (!provider || !isProviderReady) {
+      console.warn('⚠️ Chainstack WSS provider not ready; skipping live on-chain confirmation.');
+      result.liveActivityLabel = 'Provider Reconnecting';
+      return result;
+    }
+
+    // 1. Live Block & Recent On-Chain Activity Confirmation
+    const latestBlock = await provider.getBlockNumber();
+    result.latestBlock = latestBlock;
+
+    const fromBlock = Math.max(0, latestBlock - LIVE_ACTIVITY_LOOKBACK_BLOCKS);
+    const recentLogs = await provider.getLogs({
+      address: candidate.displayAddress,
+      fromBlock,
+      toBlock: latestBlock,
+    });
+
+    result.recentTxCount = Array.isArray(recentLogs) ? recentLogs.length : 0;
+
+    if (result.recentTxCount === 0) {
+      return {
+        ...result,
+        passed: false,
+        reason: `No live on-chain txs in last ${LIVE_ACTIVITY_LOOKBACK_BLOCKS} blocks (~1m)`,
+      };
+    }
+
+    result.liveActivityLabel = `Block #${latestBlock} (${result.recentTxCount} live logs/1m) 🔥`;
+
+    // 2. Dev Wallet balanceOf Check via Chainstack
+    if (
+      creatorAddress &&
+      creatorAddress.toLowerCase() !== ZERO_ADDRESS &&
+      creatorAddress.toLowerCase() !== DEAD_ADDRESS
+    ) {
+      const tokenContract = new ethers.Contract(candidate.displayAddress, ERC20_ABI, provider);
+      const [balRaw, supplyRaw, decimalsRaw] = await Promise.all([
+        tokenContract.balanceOf(creatorAddress),
+        tokenContract.totalSupply(),
+        tokenContract.decimals().catch(() => 18n),
+      ]);
+
+      const decimals = Number(decimalsRaw);
+      const devBalance = Number(ethers.formatUnits(balRaw, decimals));
+      const totalSupply = Number(ethers.formatUnits(supplyRaw, decimals));
+
+      const devHoldingPct = totalSupply > 0 ? (devBalance / totalSupply) * 100 : 0;
+      result.devHoldingPct = devHoldingPct;
+
+      if (devHoldingPct < 0.05) {
+        result.devStatus = 'Sold ✅';
+      } else {
+        result.devStatus = `Holding ${devHoldingPct.toFixed(2)}% ⚠️`;
+      }
+    } else {
+      result.devStatus = 'Renounced / N/A';
+    }
+
+    return result;
+  } catch (err) {
+    console.error(`⚠️ Chainstack on-chain analysis error (${candidate.displayAddress}):`, err.message);
+    if (String(err.message || '').toLowerCase().includes('closed') || String(err.message || '').toLowerCase().includes('socket')) {
+      scheduleReconnect(providerGeneration);
+    }
+    return {
+      ...result,
+      liveActivityLabel: 'RPC Check Skipped',
+    };
+  }
+}
+
+// ==========================================
+// 7. Hard Sleep Control (10 Minutes After Alert)
 // ==========================================
 function activateHardSleep() {
   try {
@@ -399,7 +596,7 @@ function activateHardSleep() {
     }
 
     console.log(
-      `😴 10-minute hard sleep activated. New BNB token discovery paused; DexScreener multiplier tracker remains active.`
+      `😴 10-minute hard sleep activated. Discovery paused; DexScreener multiplier tracker remains active.`
     );
 
     sleepTimer = setTimeout(() => {
@@ -418,9 +615,9 @@ function activateHardSleep() {
 }
 
 // ==========================================
-// 6. Telegram Alerts & Multiplier Tracker
+// 8. Telegram Alerts & Multiplier Tracker
 // ==========================================
-async function sendTelegramAlert(candidate, security) {
+async function sendTelegramAlert(candidate, security, onChain) {
   try {
     const safeName = escapeHtml(candidate.name || 'Unknown Token');
     const safeSymbol = escapeHtml(candidate.symbol || 'UNKNOWN');
@@ -451,6 +648,8 @@ async function sendTelegramAlert(candidate, security) {
       ``,
       `🔎 <b>Security:</b> <code>${security.honeypotStatus}</code>`,
       `👥 <b>Top 10:</b> <code>${top10Display}</code> | ⚖️ <b>Tax:</b> <code>${buyTaxDisplay}/${sellTaxDisplay}</code>`,
+      `👨‍💻 <b>Dev Status:</b> <code>${escapeHtml(onChain.devStatus)}</code>`,
+      `⚡ <b>On-Chain Activity:</b> <code>${escapeHtml(onChain.liveActivityLabel)}</code>`,
       ``,
       `📋 <b>CA:</b> <code>${displayCA}</code>`,
       ``,
@@ -474,7 +673,7 @@ async function sendTelegramAlert(candidate, security) {
 
     const messageId = response?.data?.result?.message_id || null;
     console.log(
-      `✅ BSC GOLDEN ALERT SENT: $${candidate.symbol} (${displayCA}) | MC: ${formatUsd(candidate.marketCapUsd)} | Vol: ${formatUsd(candidate.volumeH1)} [msg_id: ${messageId}]`
+      `✅ BSC GOLDEN ALERT SENT: $${candidate.symbol} (${displayCA}) | MC: ${formatUsd(candidate.marketCapUsd)} | Dev: ${onChain.devStatus} [msg_id: ${messageId}]`
     );
     return messageId;
   } catch (err) {
@@ -574,7 +773,7 @@ async function checkAllMultipliers() {
 }
 
 // ==========================================
-// 7. BSC Golden Filter Scanner (Every 45s)
+// 9. Hybrid Golden Filter Scanner (DexScreener + GoPlus + Chainstack)
 // ==========================================
 async function scanBscGoldenFilter() {
   if (isSleeping || isScanningDexScreener) return;
@@ -623,15 +822,15 @@ async function scanBscGoldenFilter() {
       return;
     }
 
-    // Sort by highest 1h USD volume descending
     goldenCandidates.sort((a, b) => b.volumeH1 - a.volumeH1);
     console.log(
-      `🎯 Golden Filter matched ${goldenCandidates.length} BSC token(s). Checking GoPlus security (highest 1h volume first)...`
+      `🎯 Golden Filter matched ${goldenCandidates.length} BSC token(s). Running GoPlus + Chainstack On-Chain verification...`
     );
 
     for (const candidate of goldenCandidates) {
       if (isSleeping) break;
 
+      // 1. GoPlus Security Check
       const security = await analyzeTokenWithGoPlus(candidate);
       if (!security.passed) {
         console.log(
@@ -642,7 +841,18 @@ async function scanBscGoldenFilter() {
         continue;
       }
 
-      const messageId = await sendTelegramAlert(candidate, security);
+      // 2. Chainstack Deep On-Chain Verification (Dev balanceOf + Live Block Activity)
+      const onChain = await analyzeOnChainWithChainstack(candidate, security.creatorAddress);
+      if (!onChain.passed) {
+        console.log(
+          `🚫 Chainstack rejected $${candidate.symbol} (${candidate.displayAddress}): ${onChain.reason}`
+        );
+        rejectedTokensCache.set(candidate.tokenLower, Date.now());
+        continue;
+      }
+
+      // 3. Send Alert & Activate 10-Minute Cooldown
+      const messageId = await sendTelegramAlert(candidate, security, onChain);
       if (messageId) {
         alertedTokens.add(candidate.tokenLower);
 
@@ -672,14 +882,12 @@ async function scanBscGoldenFilter() {
 function startSchedulers() {
   setTimeout(() => {
     scanBscGoldenFilter();
-  }, 2000);
+  }, 3000);
 
-  // Scan DexScreener every 45s
   setInterval(() => {
     scanBscGoldenFilter();
   }, DISCOVERY_INTERVAL_MS);
 
-  // Stagger Multiplier Tracker by 22s, running every 45s
   setTimeout(() => {
     checkAllMultipliers();
     setInterval(() => {
@@ -687,11 +895,11 @@ function startSchedulers() {
     }, MULTIPLIER_CHECK_INTERVAL_MS);
   }, 22 * 1000);
 
-  console.log('⏱️ Schedulers started: BSC Golden Filter (45s) & Multiplier Tracker (45s, staggered)');
+  console.log('⏱️ Schedulers started: BSC Hybrid Filter (45s) & Multiplier Tracker (45s, staggered)');
 }
 
 // ==========================================
-// 8. Memory Cleanup (Every 10 Minutes)
+// 10. Memory Cleanup (Every 10 Minutes)
 // ==========================================
 function startMemoryCleanup() {
   setInterval(() => {
@@ -711,7 +919,7 @@ function startMemoryCleanup() {
         : 'Scanning Active';
 
       console.log(
-        `🧹 Memory cleanup [${statusLabel}]: Cleared ${clearedRejects} rejected cache | Multipliers: ${trackedTokens.size} | Alerts Sent: ${alertedTokens.size}`
+        `🧹 Memory cleanup [${statusLabel} | WSS: ${isProviderReady ? 'Connected' : 'Reconnecting'}]: Cleared ${clearedRejects} rejected cache | Multipliers: ${trackedTokens.size} | Alerts Sent: ${alertedTokens.size}`
       );
     } catch (err) {
       console.error('⚠️ Error in memory cleanup:', err.message);
@@ -720,7 +928,7 @@ function startMemoryCleanup() {
 }
 
 // ==========================================
-// 9. Process Protection & Keep-Alive HTTP Server (Render)
+// 11. Process Protection & Keep-Alive HTTP Server (Render)
 // ==========================================
 process.on('uncaughtException', (err) => {
   console.error('🛡️ Uncaught Exception caught:', err.message);
@@ -737,7 +945,8 @@ try {
       JSON.stringify({
         status: 'ok',
         chain: 'BSC',
-        strategy: 'Golden Filter (14m-28m | >=250 buys | >$35K vol)',
+        mode: 'Hybrid (DexScreener + GoPlus + Chainstack WSS)',
+        chainstackConnected: isProviderReady,
         isSleeping,
         sleepRemainingMinutes: getSleepRemainingMinutes(),
         trackedMultipliers: trackedTokens.size,
@@ -755,12 +964,13 @@ try {
 }
 
 // ==========================================
-// 10. Start Bot
+// 12. Start Bot
 // ==========================================
-function startBot() {
+async function startBot() {
   try {
-    console.log('🚀 Starting BSC Golden Filter Alpha Bot (14-28m | >=250 buys | >$35K vol | 10m sleep)...');
+    console.log('🚀 Starting BSC Hybrid Alpha Bot (DexScreener 14-28m + GoPlus + Chainstack WSS)...');
     startMemoryCleanup();
+    await connectChainstackWss();
     startSchedulers();
   } catch (err) {
     console.error('❌ Startup error:', err.message);
