@@ -21,7 +21,7 @@ if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID || !BSC_WSS_URL) {
 }
 
 const PORT = process.env.PORT || 10000;
-const BROWSER_USER_AGENT = 'Mozilla/5.0';
+const DEXSCREENER_USER_AGENT = 'Mozilla/5.0 (BSC-Scanner-Bot)';
 
 // Free APIs (BSC Network)
 const DEXSCREENER_BOOSTS_URL = 'https://api.dexscreener.com/token-boosts/latest/v1';
@@ -42,7 +42,7 @@ const DEAD_ADDRESS = '0x000000000000000000000000000000000000dead';
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 // Golden Filter Thresholds (BSC 14m - 28m)
-const DISCOVERY_INTERVAL_MS = 45 * 1000;          // Scan DexScreener every 45s
+const DISCOVERY_INTERVAL_MS = 70 * 1000;          // 70s interval to prevent DexScreener 429
 const GOLDEN_MIN_AGE_MINUTES = 14;                // Min age: 14 minutes
 const GOLDEN_MAX_AGE_MINUTES = 28;                // Max age: 28 minutes
 const GOLDEN_MIN_H1_BUYS = 150;                   // >= 150 buys in 1h
@@ -55,19 +55,22 @@ const MAX_TAX_PERCENT = 5;                        // Buy & Sell tax <= 5%
 const MAX_TOP10_PERCENT = 24;                     // Top 10 holders <= 24%
 const MAX_TOP1_PERCENT = 4;                       // Top 1 single holder <= 4%
 
+// DexScreener Anti-429 Guard
+const DEX_MIN_CALL_SPACING_MS = 2000;
+const DEX_429_COOLDOWN_MS = 90 * 1000;
+const DEXSCREENER_MAX_BATCH = 30;                 // Max 30 addresses in 1 single HTTP request
+
 // Sleep, Reconnect & Cache Settings
 const HARD_PAUSE_DURATION_MS = 10 * 60 * 1000;    // 10-minute sleep after alert
 const REJECT_COOLDOWN_MS = 15 * 60 * 1000;        // Avoid re-checking failed coins for 15m
 const CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
 const RECONNECT_DELAY_MS = 5000;
-const DEX_429_COOLDOWN_MS = 60 * 1000;
 const LIVE_ACTIVITY_LOOKBACK_BLOCKS = 20;         // ~60s lookback on BSC (3s/block)
 
-// Multiplier Tracker Settings (45s via DexScreener)
+// Multiplier Tracker Settings (70s via DexScreener)
 const MULTIPLIER_LEVELS = [1.5, 2, 3, 5, 8, 10, 15, 20, 50];
-const MULTIPLIER_CHECK_INTERVAL_MS = 45 * 1000;
+const MULTIPLIER_CHECK_INTERVAL_MS = 70 * 1000;
 const MULTIPLIER_TRACK_DURATION_MS = 3 * 60 * 60 * 1000; // 3 hours
-const DEXSCREENER_BATCH_SIZE = 30;
 
 // In-Memory State
 const alertedTokens = new Set();                  // tokenLower
@@ -80,7 +83,11 @@ let sleepTimer = null;
 
 let isScanningDexScreener = false;
 let isCheckingMultipliers = false;
+
+// DexScreener Serialized Pacing & 429 Guard
+let lastDexCallAt = 0;
 let dexRateLimitUntil = 0;
+let dexRequestLock = Promise.resolve();
 
 // Chainstack WebSocket Provider State
 let provider = null;
@@ -237,50 +244,73 @@ async function connectChainstackWss() {
 }
 
 // ==========================================
-// 4. DexScreener HTTP Helper (User-Agent + 429 Protection)
+// 4. DexScreener Single-Batch Discovery & Anti-429 Guard
 // ==========================================
-async function dexScreenerGet(url) {
-  try {
-    const now = Date.now();
-    if (now < dexRateLimitUntil) {
-      const waitSec = Math.ceil((dexRateLimitUntil - now) / 1000);
-      console.log(`⏳ Skipping DexScreener call (429 cooldown: ${waitSec}s left)`);
+function dexScreenerGet(url) {
+  const run = async () => {
+    try {
+      const now = Date.now();
+      if (now < dexRateLimitUntil) {
+        const waitSec = Math.ceil((dexRateLimitUntil - now) / 1000);
+        console.log(`⏳ Skipping DexScreener call (429 cooldown: ${waitSec}s left)`);
+        return null;
+      }
+
+      const elapsed = now - lastDexCallAt;
+      if (elapsed < DEX_MIN_CALL_SPACING_MS) {
+        await sleep(DEX_MIN_CALL_SPACING_MS - elapsed);
+      }
+
+      if (Date.now() < dexRateLimitUntil) {
+        return null;
+      }
+
+      lastDexCallAt = Date.now();
+      const response = await axios.get(url, {
+        headers: {
+          'User-Agent': DEXSCREENER_USER_AGENT,
+          Accept: 'application/json',
+        },
+        timeout: 8000,
+      });
+
+      return response.data;
+    } catch (err) {
+      if (err.response?.status === 429) {
+        dexRateLimitUntil = Date.now() + DEX_429_COOLDOWN_MS;
+        console.warn(
+          `⚠️ DexScreener 429 Too Many Requests. Cooling down for ${DEX_429_COOLDOWN_MS / 1000}s...`
+        );
+      } else {
+        console.error('⚠️ DexScreener request failed:', err.message);
+      }
       return null;
     }
+  };
 
-    const res = await axios.get(url, {
-      headers: {
-        'User-Agent': BROWSER_USER_AGENT,
-        Accept: 'application/json',
-      },
-      timeout: 8000,
-    });
-
-    return res.data;
-  } catch (err) {
-    if (err.response?.status === 429) {
-      dexRateLimitUntil = Date.now() + DEX_429_COOLDOWN_MS;
-      console.warn(`⚠️ DexScreener 429 Too Many Requests. Cooling down for ${DEX_429_COOLDOWN_MS / 1000}s...`);
-    } else {
-      console.error('⚠️ DexScreener request failed:', err.message);
-    }
-    return null;
-  }
+  const next = dexRequestLock.then(run, run);
+  dexRequestLock = next.catch(() => null);
+  return next;
 }
 
 async function fetchLatestBscCandidateAddresses() {
-  const addresses = new Set();
+  const addressMap = new Map(); // tokenLower -> displayAddress
   try {
-    const [boostsData, profilesData] = await Promise.all([
-      dexScreenerGet(DEXSCREENER_BOOSTS_URL),
-      dexScreenerGet(DEXSCREENER_PROFILES_URL),
-    ]);
+    const boostsData = await dexScreenerGet(DEXSCREENER_BOOSTS_URL);
+    const profilesData = await dexScreenerGet(DEXSCREENER_PROFILES_URL);
 
+    const now = Date.now();
     const collectBsc = (list) => {
       if (!Array.isArray(list)) return;
       for (const item of list) {
-        if (String(item?.chainId || '').toLowerCase() === 'bsc' && item?.tokenAddress) {
-          addresses.add(String(item.tokenAddress).trim());
+        if (String(item?.chainId || '').toLowerCase() !== 'bsc' || !item?.tokenAddress) continue;
+        const displayAddr = String(item.tokenAddress).trim();
+        const lowerAddr = displayAddr.toLowerCase();
+        if (alertedTokens.has(lowerAddr)) continue;
+        const rejectedAt = rejectedTokensCache.get(lowerAddr);
+        if (rejectedAt && now - rejectedAt < REJECT_COOLDOWN_MS) continue;
+        if (!addressMap.has(lowerAddr)) {
+          addressMap.set(lowerAddr, displayAddr);
         }
       }
     };
@@ -290,58 +320,56 @@ async function fetchLatestBscCandidateAddresses() {
   } catch (err) {
     console.error('⚠️ Error in fetchLatestBscCandidateAddresses:', err.message);
   }
-  return [...addresses];
+  return [...addressMap.values()].slice(0, DEXSCREENER_MAX_BATCH);
 }
 
+// Single HTTP request for up to 30 BSC addresses (NO loop)
 async function fetchBscPairsBatch(addresses) {
   const bestPairsByToken = new Map();
   try {
     if (!Array.isArray(addresses) || addresses.length === 0) return bestPairsByToken;
 
-    const unique = [...new Set(addresses.map((a) => String(a).trim()).filter(Boolean))];
+    const batch = [...new Set(addresses.map((a) => String(a).trim()).filter(Boolean))].slice(
+      0,
+      DEXSCREENER_MAX_BATCH
+    );
+    if (batch.length === 0) return bestPairsByToken;
 
-    for (let i = 0; i < unique.length; i += DEXSCREENER_BATCH_SIZE) {
-      const chunk = unique.slice(i, i + DEXSCREENER_BATCH_SIZE);
-      const data = await dexScreenerGet(`${DEXSCREENER_TOKENS_URL}/${chunk.join(',')}`);
-      const pairs = data?.pairs;
-      if (!Array.isArray(pairs)) continue;
+    const data = await dexScreenerGet(`${DEXSCREENER_TOKENS_URL}/${batch.join(',')}`);
+    const pairs = data?.pairs;
+    if (!Array.isArray(pairs)) return bestPairsByToken;
 
-      for (const pair of pairs) {
-        if (String(pair?.chainId || '').toLowerCase() !== 'bsc') continue;
-        const displayAddress = pair?.baseToken?.address;
-        if (!displayAddress) continue;
+    for (const pair of pairs) {
+      if (String(pair?.chainId || '').toLowerCase() !== 'bsc') continue;
+      const displayAddress = pair?.baseToken?.address;
+      if (!displayAddress) continue;
 
-        const tokenLower = displayAddress.toLowerCase();
-        const liquidityUsd = Number(pair?.liquidity?.usd) || 0;
-        const volumeH1 = Number(pair?.volume?.h1) || 0;
-        const existing = bestPairsByToken.get(tokenLower);
+      const tokenLower = displayAddress.toLowerCase();
+      const liquidityUsd = Number(pair?.liquidity?.usd) || 0;
+      const volumeH1 = Number(pair?.volume?.h1) || 0;
+      const existing = bestPairsByToken.get(tokenLower);
 
-        if (
-          !existing ||
-          liquidityUsd > existing.liquidityUsd ||
-          (liquidityUsd === existing.liquidityUsd && volumeH1 > existing.volumeH1)
-        ) {
-          bestPairsByToken.set(tokenLower, {
-            tokenLower,
-            displayAddress,
-            pairAddress: String(pair.pairAddress || '').toLowerCase(),
-            dexId: String(pair.dexId || '').toLowerCase(),
-            pairUrl: String(pair.url || '').toLowerCase(),
-            name: pair?.baseToken?.name || 'Unknown Token',
-            symbol: pair?.baseToken?.symbol || 'UNKNOWN',
-            priceUsd: Number(pair.priceUsd) || 0,
-            marketCapUsd: Number(pair.marketCap) || Number(pair.fdv) || 0,
-            liquidityUsd,
-            volumeH1,
-            buysH1: Number(pair?.txns?.h1?.buys) || 0,
-            sellsH1: Number(pair?.txns?.h1?.sells) || 0,
-            pairCreatedAt: Number(pair.pairCreatedAt) || 0,
-          });
-        }
-      }
-
-      if (i + DEXSCREENER_BATCH_SIZE < unique.length) {
-        await sleep(300);
+      if (
+        !existing ||
+        liquidityUsd > existing.liquidityUsd ||
+        (liquidityUsd === existing.liquidityUsd && volumeH1 > existing.volumeH1)
+      ) {
+        bestPairsByToken.set(tokenLower, {
+          tokenLower,
+          displayAddress,
+          pairAddress: String(pair.pairAddress || '').toLowerCase(),
+          dexId: String(pair.dexId || '').toLowerCase(),
+          pairUrl: String(pair.url || '').toLowerCase(),
+          name: pair?.baseToken?.name || 'Unknown Token',
+          symbol: pair?.baseToken?.symbol || 'UNKNOWN',
+          priceUsd: Number(pair.priceUsd) || 0,
+          marketCapUsd: Number(pair.marketCap) || Number(pair.fdv) || 0,
+          liquidityUsd,
+          volumeH1,
+          buysH1: Number(pair?.txns?.h1?.buys) || 0,
+          sellsH1: Number(pair?.txns?.h1?.sells) || 0,
+          pairCreatedAt: Number(pair.pairCreatedAt) || 0,
+        });
       }
     }
   } catch (err) {
@@ -358,7 +386,7 @@ async function analyzeTokenWithGoPlus(candidate) {
     const addrLower = candidate.tokenLower;
     const res = await axios.get(`${GOPLUS_BSC_URL}?contract_addresses=${addrLower}`, {
       headers: {
-        'User-Agent': BROWSER_USER_AGENT,
+        'User-Agent': DEXSCREENER_USER_AGENT,
         Accept: 'application/json',
       },
       timeout: 8000,
@@ -615,7 +643,7 @@ function activateHardSleep() {
 }
 
 // ==========================================
-// 8. Telegram Alerts & Multiplier Tracker
+// 8. Telegram Alerts & 70s Multiplier Tracker
 // ==========================================
 async function sendTelegramAlert(candidate, security, onChain) {
   try {
@@ -717,7 +745,8 @@ async function sendMultiplierReply(tokenLower, tracker, multiplier, currentMC) {
 }
 
 async function checkAllMultipliers() {
-  if (isCheckingMultipliers) return;
+  // Never contact DexScreener when there are no tracked tokens
+  if (trackedTokens.size === 0 || isCheckingMultipliers) return;
   isCheckingMultipliers = true;
 
   try {
@@ -733,7 +762,7 @@ async function checkAllMultipliers() {
       }
     }
 
-    if (activeAddresses.length === 0) return;
+    if (trackedTokens.size === 0 || activeAddresses.length === 0) return;
 
     const pairsMap = await fetchBscPairsBatch(activeAddresses);
     if (pairsMap.size === 0) return;
@@ -773,7 +802,7 @@ async function checkAllMultipliers() {
 }
 
 // ==========================================
-// 9. Hybrid Golden Filter Scanner (DexScreener + GoPlus + Chainstack)
+// 9. Hybrid Golden Filter Scanner (Every 70s)
 // ==========================================
 async function scanBscGoldenFilter() {
   if (isSleeping || isScanningDexScreener) return;
@@ -884,18 +913,20 @@ function startSchedulers() {
     scanBscGoldenFilter();
   }, 3000);
 
+  // Run Golden Filter scan every 70 seconds
   setInterval(() => {
     scanBscGoldenFilter();
   }, DISCOVERY_INTERVAL_MS);
 
+  // Stagger Multiplier Tracker by 35s and run every 70 seconds
   setTimeout(() => {
     checkAllMultipliers();
     setInterval(() => {
       checkAllMultipliers();
     }, MULTIPLIER_CHECK_INTERVAL_MS);
-  }, 22 * 1000);
+  }, 35 * 1000);
 
-  console.log('⏱️ Schedulers started: BSC Hybrid Filter (45s) & Multiplier Tracker (45s, staggered)');
+  console.log('⏱️ Schedulers started: BSC Hybrid Filter (70s) & Multiplier Tracker (70s, staggered by 35s)');
 }
 
 // ==========================================
@@ -947,6 +978,7 @@ try {
         chain: 'BSC',
         mode: 'Hybrid (DexScreener + GoPlus + Chainstack WSS)',
         strategy: 'Golden Filter (14m-28m | >=150 buys | >$35K vol | >=$7K liq)',
+        pollingIntervalSeconds: DISCOVERY_INTERVAL_MS / 1000,
         chainstackConnected: isProviderReady,
         isSleeping,
         sleepRemainingMinutes: getSleepRemainingMinutes(),
@@ -969,7 +1001,7 @@ try {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting BSC Hybrid Alpha Bot (14-28m | >=150 buys | >$35K vol | >=$7K liq | 10m sleep)...');
+    console.log('🚀 Starting BSC Hybrid Alpha Bot (70s polling | 14-28m | >=150 buys | >$35K vol | >=$7K liq | 10m sleep)...');
     startMemoryCleanup();
     await connectChainstackWss();
     startSchedulers();
