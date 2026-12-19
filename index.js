@@ -45,9 +45,9 @@ const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 const DISCOVERY_INTERVAL_MS = 45 * 1000;          // Scan DexScreener every 45s
 const GOLDEN_MIN_AGE_MINUTES = 14;                // Min age: 14 minutes
 const GOLDEN_MAX_AGE_MINUTES = 28;                // Max age: 28 minutes
-const GOLDEN_MIN_H1_BUYS = 250;                   // >= 250 buys in 1h
+const GOLDEN_MIN_H1_BUYS = 150;                   // >= 150 buys in 1h
 const GOLDEN_MIN_H1_VOLUME_USD = 35000;           // > $35,000 volume in 1h
-const GOLDEN_MIN_LIQUIDITY_USD = 10000;           // >= $10,000 liquidity (PancakeSwap/DEX)
+const GOLDEN_MIN_LIQUIDITY_USD = 7000;            // >= $7,000 liquidity (PancakeSwap/DEX)
 const GOLDEN_MIN_FOURMEME_LIQ_USD = 4000;         // >= $4,000 liquidity (Four.meme)
 
 // GoPlus Security Thresholds
@@ -518,7 +518,6 @@ async function analyzeOnChainWithChainstack(candidate, creatorAddress) {
       return result;
     }
 
-    // 1. Live Block & Recent On-Chain Activity Confirmation
     const latestBlock = await provider.getBlockNumber();
     result.latestBlock = latestBlock;
 
@@ -541,7 +540,6 @@ async function analyzeOnChainWithChainstack(candidate, creatorAddress) {
 
     result.liveActivityLabel = `Block #${latestBlock} (${result.recentTxCount} live logs/1m) 🔥`;
 
-    // 2. Dev Wallet balanceOf Check via Chainstack
     if (
       creatorAddress &&
       creatorAddress.toLowerCase() !== ZERO_ADDRESS &&
@@ -588,6 +586,8 @@ async function analyzeOnChainWithChainstack(candidate, creatorAddress) {
 // ==========================================
 function activateHardSleep() {
   try {
+    if (isSleeping) return;
+
     isSleeping = true;
     sleepUntil = Date.now() + HARD_PAUSE_DURATION_MS;
 
@@ -946,6 +946,7 @@ try {
         status: 'ok',
         chain: 'BSC',
         mode: 'Hybrid (DexScreener + GoPlus + Chainstack WSS)',
+        strategy: 'Golden Filter (14m-28m | >=150 buys | >$35K vol | >=$7K liq)',
         chainstackConnected: isProviderReady,
         isSleeping,
         sleepRemainingMinutes: getSleepRemainingMinutes(),
@@ -968,7 +969,7 @@ try {
 // ==========================================
 async function startBot() {
   try {
-    console.log('🚀 Starting BSC Hybrid Alpha Bot (DexScreener 14-28m + GoPlus + Chainstack WSS)...');
+    console.log('🚀 Starting BSC Hybrid Alpha Bot (14-28m | >=150 buys | >$35K vol | >=$7K liq | 10m sleep)...');
     startMemoryCleanup();
     await connectChainstackWss();
     startSchedulers();
